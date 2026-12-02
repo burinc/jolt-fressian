@@ -26,19 +26,31 @@
     fress.writer's inheritance-lookup builder) that need to scan the keys
     themselves rather than look one up"))
 
-(defn- index-of [v x]
+(defn- key-index
+  "The position of key k in the [k v k v ...] vector v, or -1. Steps over the
+  keys only: a handler fn is never a key, so it is never compared."
+  [v k]
   (loop [i 0]
     (cond
       (>= i (count v)) -1
-      (= (nth v i) x) i
-      :else (recur (inc i)))))
+      (= (nth v i) k) i
+      :else (recur (+ i 2)))))
 
+;; The table is the ordered [k v k v ...] vector, which `entries` hands out and
+;; the writer's inheritance lookup scans in order, plus a map from key to handler
+;; for `?get`. The writer asks `?get` with a class for every value it writes, so
+;; a linear scan there made handler lookup most of a write: on jolt, comparing a
+;; class with `=` against every key and every handler fn of the table was ~70%
+;; of the CPU of a datahike commit. Upstream's JS `.indexOf` compares by identity
+;; and is cheap; a hash lookup is what keeps it cheap here. Both fields are
+;; persistent values, so a derived table still cannot affect the one it was
+;; built from.
 (defn- table-set! [table k v]
-  (let [a (.-a table)
-        i (index-of a k)]
-    (if (> i -1)
-      (set! (.-a table) (assoc a (inc i) v))
+  (let [a (.-a table)]
+    (if (contains? (.-m table) k)
+      (set! (.-a table) (assoc a (inc (key-index a k)) v))
       (set! (.-a table) (conj a k v)))
+    (set! (.-m table) (assoc (.-m table) k v))
     table))
 
 (defn- add-handler [table [k handler]]
@@ -47,13 +59,18 @@
     (reduce (fn [t k] (table-set! t k handler)) table k)
     (table-set! table k handler)))
 
-(deftype HandlerTable [^:unsynchronized-mutable a]
+(deftype HandlerTable [^:unsynchronized-mutable a ^:unsynchronized-mutable m]
   IHandlerTable
-  (?get [_this k]
-    (let [i (index-of a k)]
-      (when (> i -1) (nth a (inc i)))))
+  (?get [_this k] (get m k))
   (add-handlers [this handlers] (reduce add-handler this handlers))
   (entries [_this] a))
 
-(defn from-array [arr] (HandlerTable. (vec arr)))
-(defn from-table [t] (HandlerTable. (.-a ^HandlerTable t)))
+(defn- index-map
+  "key -> handler for a [k v k v ...] vector; the first occurrence of a key
+  wins, as the scan this replaces found it first."
+  [a]
+  (reduce (fn [m [k v]] (if (contains? m k) m (assoc m k v)))
+          {} (partition 2 a)))
+
+(defn from-array [arr] (let [a (vec arr)] (HandlerTable. a (index-map a))))
+(defn from-table [t] (HandlerTable. (.-a ^HandlerTable t) (.-m ^HandlerTable t)))
