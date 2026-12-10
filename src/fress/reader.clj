@@ -75,23 +75,23 @@
   (resetCaches [this]))
 
 (defn internalReadString [rdr length]
-  (String. ^bytes (rawIn/readFully (.-raw-in rdr) length) "UTF-8"))
+  (rawIn/read-utf8! (.-raw-in rdr) length))
 
 (defn readUTF8
   [rdr]
   (let [length (readCount- rdr)]
-    (String. ^bytes (rawIn/readFully (.-raw-in rdr) length) "UTF-8")))
+    (rawIn/read-utf8! (.-raw-in rdr) length)))
 
 (defn internalReadDouble [rdr code]
   (cond
-    (== code codes/DOUBLE) (rawIn/readRawDouble (.-raw-in rdr))
+    (== code codes/DOUBLE) (rawIn/read-double! (.-raw-in rdr))
     (== code codes/DOUBLE_0) 0.0
     (== code codes/DOUBLE_1) 1.0
     :else
     (let [o (read- rdr code)]
       (if (number? o)
         o
-        (util/expected "double" code (rawIn/getBytesRead (.-raw-in rdr)) o)))))
+        (util/expected "double" code (rawIn/bytes-read (.-raw-in rdr)) o)))))
 
 (defn internalReadInt
   [rdr code]
@@ -102,30 +102,30 @@
     (bit-and code 0xFF)
 
     (<= 0x40 code 0x5F)
-    (bit-or (bit-shift-left (- code codes/INT_PACKED_2_ZERO) 8) (rawIn/readRawInt8 (.-raw-in rdr)))
+    (bit-or (bit-shift-left (- code codes/INT_PACKED_2_ZERO) 8) (rawIn/read-byte! (.-raw-in rdr)))
 
     (<= 0x60 code 0x6F)
-    (bit-or (bit-shift-left (- code codes/INT_PACKED_3_ZERO) 16) (rawIn/readRawInt16 (.-raw-in rdr)))
+    (bit-or (bit-shift-left (- code codes/INT_PACKED_3_ZERO) 16) (rawIn/read-int16! (.-raw-in rdr)))
 
     (<= 0x70 code 0x73)
-    (bit-or (bit-shift-left (- code codes/INT_PACKED_4_ZERO) 24) (rawIn/readRawInt24 (.-raw-in rdr)))
+    (bit-or (bit-shift-left (- code codes/INT_PACKED_4_ZERO) 24) (rawIn/read-int24! (.-raw-in rdr)))
 
     (<= 0x74 code 0x77)
-    (bit-or (bit-shift-left (- code codes/INT_PACKED_5_ZERO) 32) (rawIn/readRawInt32 (.-raw-in rdr)))
+    (bit-or (bit-shift-left (- code codes/INT_PACKED_5_ZERO) 32) (rawIn/read-int32! (.-raw-in rdr)))
 
     (<= 0x78 code 0x7B)
-    (bit-or (bit-shift-left (- code codes/INT_PACKED_6_ZERO) 40) (rawIn/readRawInt40 (.-raw-in rdr)))
+    (bit-or (bit-shift-left (- code codes/INT_PACKED_6_ZERO) 40) (rawIn/read-int40! (.-raw-in rdr)))
 
     (<= 0x7C code 0x7F)
-    (bit-or (bit-shift-left (- code codes/INT_PACKED_7_ZERO) 48) (rawIn/readRawInt48 (.-raw-in rdr)))
+    (bit-or (bit-shift-left (- code codes/INT_PACKED_7_ZERO) 48) (rawIn/read-int48! (.-raw-in rdr)))
 
     (== code codes/INT)
-    (rawIn/readRawInt64 (.-raw-in rdr))
+    (rawIn/read-int64! (.-raw-in rdr))
 
     :else
     (let [o (read- rdr code)]
       (if (number? o) o
-        (util/expected "i64" code (rawIn/getBytesRead (.-raw-in rdr)) o)))))
+        (util/expected "i64" code (rawIn/bytes-read (.-raw-in rdr)) o)))))
 
 (defn internalReadList [rdr length]
   (vec (readObjects- rdr length)))
@@ -133,7 +133,7 @@
 (defn internalReadBytes
   "called on codes/BYTES"
   [rdr length]
-  (rawIn/readFully (.-raw-in rdr) length))
+  (rawIn/read-fully! (.-raw-in rdr) length))
 
 (defn internalReadChunkedBytes
   "called on codes/BYTES_CHUNK"
@@ -171,7 +171,7 @@
               (recur))
 
           :else
-          (util/expected "chunked string" code (rawIn/getBytesRead (.-raw-in rdr))))))
+          (util/expected "chunked string" code (rawIn/bytes-read (.-raw-in rdr))))))
     (.toString sb)))
 
 (defn internalRead [rdr code]
@@ -201,7 +201,7 @@
     (internalReadDouble rdr code)
 
     (== code codes/FLOAT)
-    (rawIn/readRawFloat (.-raw-in rdr))
+    (rawIn/read-float! (.-raw-in rdr))
 
     (<= codes/BYTES_PACKED_LENGTH_START code (dec codes/BYTES_PACKED_LENGTH_END))
     (internalReadBytes rdr (- code codes/BYTES_PACKED_LENGTH_START))
@@ -236,8 +236,8 @@
       (handler (readOpenList rdr)))
 
     (== code codes/FOOTER)
-    (let [calculated-length (dec (rawIn/getBytesRead (.-raw-in rdr)))
-          magic (+ (bit-shift-left codes/FOOTER 24) (rawIn/readRawInt24 (.-raw-in rdr)))]
+    (let [calculated-length (dec (rawIn/bytes-read (.-raw-in rdr)))
+          magic (+ (bit-shift-left codes/FOOTER 24) (rawIn/read-int24! (.-raw-in rdr)))]
       (validateFooter rdr calculated-length magic)
       (readObject rdr))
 
@@ -302,31 +302,31 @@
                          ^:unsynchronized-mutable priorityCache
                          ^:unsynchronized-mutable structCache]
   IFressianReader
-  (readNextCode [_this] (rawIn/readRawByte raw-in))
-  (readInt [this] (internalReadInt this (readNextCode this)))
+  (readNextCode [_this] (rawIn/read-byte! raw-in))
+  (readInt [this] (internalReadInt this (rawIn/read-byte! raw-in)))
   (readInt32 [this]
-    (let [i (readInt this)]
+    (let [i (internalReadInt this (rawIn/read-byte! raw-in))]
       (when (or (< i util/i32_MIN_VALUE) (< util/i32_MAX_VALUE i))
         (throw (ex-info (str "value " i " out of range for i32") {})))
       i))
   (readCount- [this] (readInt32 this))
   (read- [this code] (internalRead this code))
-  (readObject [this] (read- this (readNextCode this)))
+  (readObject [this] (internalRead this (rawIn/read-byte! raw-in)))
   (readFloat [this]
-    (let [code (readNextCode this)]
+    (let [code (rawIn/read-byte! raw-in)]
       (if (== code codes/FLOAT)
-        (rawIn/readRawFloat raw-in)
-        (let [o (read- this code)]
-          (if (number? o) o (util/expected "float" code (rawIn/getBytesRead raw-in) o))))))
-  (readDouble [this] (internalReadDouble this (readNextCode this)))
+        (rawIn/read-float! raw-in)
+        (let [o (internalRead this code)]
+          (if (number? o) o (util/expected "float" code (rawIn/bytes-read raw-in) o))))))
+  (readDouble [this] (internalReadDouble this (rawIn/read-byte! raw-in)))
   (readBoolean [this]
-    (let [code (readNextCode this)]
+    (let [code (rawIn/read-byte! raw-in)]
       (cond
         (== code codes/TRUE) true
         (== code codes/FALSE) false
         :else
-        (let [o (read- this code)]
-          (if (boolean? o) o (util/expected "boolean" code (rawIn/getBytesRead raw-in) o))))))
+        (let [o (internalRead this code)]
+          (if (boolean? o) o (util/expected "boolean" code (rawIn/bytes-read raw-in) o))))))
 
   (getStructCache- [this]
     (or structCache
@@ -383,17 +383,17 @@
             o))
         (throw (ex-info (str "Requested object beyond end of cache at " index) {})))))
   (validateFooter [this]
-    (let [calculated-length (rawIn/getBytesRead raw-in)
-          magic-from-stream (rawIn/readRawInt32 raw-in)]
+    (let [calculated-length (rawIn/bytes-read raw-in)
+          magic-from-stream (rawIn/read-int32! raw-in)]
       (validateFooter this calculated-length magic-from-stream)))
   (validateFooter [this calculated-length magic-from-stream]
     (if-not (== magic-from-stream codes/FOOTER_MAGIC)
       (throw (ex-info (str "Invalid footer magic, expected " codes/FOOTER_MAGIC " got " magic-from-stream) {}))
-      (let [length-from-stream (rawIn/readRawInt32 raw-in)]
+      (let [length-from-stream (rawIn/read-int32! raw-in)]
         (if-not (== length-from-stream calculated-length)
           (throw (ex-info (str "Invalid footer length, expected " calculated-length " got " length-from-stream) {}))
           (do
-            (rawIn/validateChecksum raw-in)
+            (rawIn/validate-checksum! raw-in)
             (resetCaches this)))))))
 
 (defn readSet [rdr _ _]

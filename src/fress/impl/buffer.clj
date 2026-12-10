@@ -14,7 +14,8 @@
       .push (JS arrays are dynamic). jolt byte-arrays are fixed-size, so growth
       here re-allocates and bulk-copies (System/arraycopy) on overflow, doubling
       capacity — the same algorithm the real org.fressian.impl.BytesOutputStream
-      uses on the JVM.")
+      uses on the JVM."
+  (:import [java.nio.charset StandardCharsets]))
 
 (defprotocol IBuffer
   (getByte [this index])
@@ -42,41 +43,141 @@
   (flushTo [this out] [this out offset]
     "write bytes into an externally provided byte-array at the given offset"))
 
-(deftype BufferReader [^bytes backing ^long backing-offset ^:unsynchronized-mutable ^long bytesRead]
+(deftype BufferReader [^bytes backing ^long backing-offset ^long end ^:unsynchronized-mutable ^long pos]
   IBuffer
-  (reset [this] (set! (.-bytesRead this) 0))
+  (reset [this] (set! (.-pos this) backing-offset))
   (getByte [_this index] (aget backing (+ backing-offset index)))
   (getBytes [_this off length]
     (let [start (+ backing-offset off)]
       (java.util.Arrays/copyOfRange backing start (+ start length))))
   IBufferReader
-  (getBytesRead [_this] bytesRead)
-  (notifyBytesRead [this n] (set! (.-bytesRead this) (+ bytesRead n)))
+  (getBytesRead [_this] (- pos backing-offset))
+  (notifyBytesRead [this n] (set! (.-pos this) (+ pos n)))
   (readUnsignedByte [this]
-    (let [i (+ backing-offset bytesRead)]
-      (when (>= i (alength backing)) (throw (ex-info "EOF" {})))
-      (let [b (bit-and (aget backing i) 0xFF)]
-        (notifyBytesRead this 1)
-        b)))
+    (when (>= pos end) (throw (ex-info "EOF" {})))
+    (let [b (bit-and (aget backing pos) 0xFF)]
+      (set! (.-pos this) (inc pos))
+      b))
   (readSignedByte [this]
-    (let [i (+ backing-offset bytesRead)]
-      (when (>= i (alength backing)) (throw (ex-info "EOF" {})))
-      (let [b (aget backing i)]
-        (notifyBytesRead this 1)
-        b)))
+    (when (>= pos end) (throw (ex-info "EOF" {})))
+    (let [b (aget backing pos)]
+      (set! (.-pos this) (inc pos))
+      b))
   (readSignedBytes [this length]
-    (let [start (+ backing-offset bytesRead)
-          out (java.util.Arrays/copyOfRange backing start (+ start length))]
-      (notifyBytesRead this length)
+    (let [next-pos (+ pos length)
+          out (java.util.Arrays/copyOfRange backing pos next-pos)]
+      (set! (.-pos this) next-pos)
       out))
   (readUnsignedBytes [this length]
-    (let [start (+ backing-offset bytesRead)
-          out (int-array length)]
-      (dotimes [i length] (aset out i (bit-and (aget backing (+ start i)) 0xFF)))
-      (notifyBytesRead this length)
+    (let [out (int-array length)]
+      (dotimes [i length] (aset out i (bit-and (aget backing (+ pos i)) 0xFF)))
+      (set! (.-pos this) (+ pos length))
       out)))
 
-(deftype BytesOutputStream [^:unsynchronized-mutable ^bytes arr ^:unsynchronized-mutable ^long bytesWritten]
+(defn br-read-u8!
+  ^long [^BufferReader br]
+  (let [p (.-pos br)]
+    (when (>= p (.-end br)) (throw (ex-info "EOF" {})))
+    (set! (.-pos br) (inc p))
+    (bit-and (aget (.-backing br) p) 0xFF)))
+
+(defn br-read-u16!
+  ^long [^BufferReader br]
+  (let [p (.-pos br)
+        np (+ p 2)]
+    (when (> np (.-end br)) (throw (ex-info "EOF" {})))
+    (set! (.-pos br) np)
+    (let [backing (.-backing br)]
+      (bit-or (bit-shift-left (bit-and (aget backing p) 0xFF) 8)
+              (bit-and (aget backing (+ p 1)) 0xFF)))))
+
+(defn br-read-u24!
+  ^long [^BufferReader br]
+  (let [p (.-pos br)
+        np (+ p 3)]
+    (when (> np (.-end br)) (throw (ex-info "EOF" {})))
+    (set! (.-pos br) np)
+    (let [backing (.-backing br)]
+      (bit-or (bit-shift-left (bit-and (aget backing p) 0xFF) 16)
+              (bit-or (bit-shift-left (bit-and (aget backing (+ p 1)) 0xFF) 8)
+                      (bit-and (aget backing (+ p 2)) 0xFF))))))
+
+(defn br-read-u32!
+  ^long [^BufferReader br]
+  (let [p (.-pos br)
+        np (+ p 4)]
+    (when (> np (.-end br)) (throw (ex-info "EOF" {})))
+    (set! (.-pos br) np)
+    (let [backing (.-backing br)]
+      (bit-or (bit-shift-left (bit-and (aget backing p) 0xFF) 24)
+              (bit-or (bit-shift-left (bit-and (aget backing (+ p 1)) 0xFF) 16)
+                      (bit-or (bit-shift-left (bit-and (aget backing (+ p 2)) 0xFF) 8)
+                              (bit-and (aget backing (+ p 3)) 0xFF)))))))
+
+(defn br-read-u40!
+  ^long [^BufferReader br]
+  (let [p (.-pos br)
+        np (+ p 5)]
+    (when (> np (.-end br)) (throw (ex-info "EOF" {})))
+    (set! (.-pos br) np)
+    (let [backing (.-backing br)]
+      (bit-or (bit-shift-left (bit-and (aget backing p) 0xFF) 32)
+              (bit-or (bit-shift-left (bit-and (aget backing (+ p 1)) 0xFF) 24)
+                      (bit-or (bit-shift-left (bit-and (aget backing (+ p 2)) 0xFF) 16)
+                              (bit-or (bit-shift-left (bit-and (aget backing (+ p 3)) 0xFF) 8)
+                                      (bit-and (aget backing (+ p 4)) 0xFF))))))))
+
+(defn br-read-u48!
+  ^long [^BufferReader br]
+  (let [p (.-pos br)
+        np (+ p 6)]
+    (when (> np (.-end br)) (throw (ex-info "EOF" {})))
+    (set! (.-pos br) np)
+    (let [backing (.-backing br)]
+      (bit-or (bit-shift-left (bit-and (aget backing p) 0xFF) 40)
+              (bit-or (bit-shift-left (bit-and (aget backing (+ p 1)) 0xFF) 32)
+                      (bit-or (bit-shift-left (bit-and (aget backing (+ p 2)) 0xFF) 24)
+                              (bit-or (bit-shift-left (bit-and (aget backing (+ p 3)) 0xFF) 16)
+                                      (bit-or (bit-shift-left (bit-and (aget backing (+ p 4)) 0xFF) 8)
+                                              (bit-and (aget backing (+ p 5)) 0xFF)))))))))
+
+(defn br-read-i64!
+  ^long [^BufferReader br]
+  (let [p (.-pos br)
+        np (+ p 8)]
+    (when (> np (.-end br)) (throw (ex-info "EOF" {})))
+    (set! (.-pos br) np)
+    (let [backing (.-backing br)]
+      (bit-or (bit-shift-left (bit-and (aget backing p) 0xFF) 56)
+              (bit-or (bit-shift-left (bit-and (aget backing (+ p 1)) 0xFF) 48)
+                      (bit-or (bit-shift-left (bit-and (aget backing (+ p 2)) 0xFF) 40)
+                              (bit-or (bit-shift-left (bit-and (aget backing (+ p 3)) 0xFF) 32)
+                                      (bit-or (bit-shift-left (bit-and (aget backing (+ p 4)) 0xFF) 24)
+                                              (bit-or (bit-shift-left (bit-and (aget backing (+ p 5)) 0xFF) 16)
+                                                      (bit-or (bit-shift-left (bit-and (aget backing (+ p 6)) 0xFF) 8)
+                                                              (bit-and (aget backing (+ p 7)) 0xFF)))))))))))
+
+(defn br-read-bytes!
+  ^bytes [^BufferReader br length]
+  (let [p (.-pos br)
+        np (+ p length)]
+    (when (> np (.-end br)) (throw (ex-info "EOF" {})))
+    (set! (.-pos br) np)
+    (java.util.Arrays/copyOfRange (.-backing br) p np)))
+
+(defn br-read-utf8!
+  ^String [^BufferReader br length]
+  (let [p (.-pos br)
+        np (+ p length)]
+    (when (> np (.-end br)) (throw (ex-info "EOF" {})))
+    (set! (.-pos br) np)
+    (if (zero? length)
+      ""
+      (String. (.-backing br) p length StandardCharsets/UTF_8))))
+
+(deftype BytesOutputStream [^:unsynchronized-mutable ^bytes arr
+                            ^:unsynchronized-mutable ^long cap
+                            ^:unsynchronized-mutable ^long bytesWritten]
   clojure.lang.IDeref
   (deref [this] (toByteArray this))
   IBuffer
@@ -85,7 +186,7 @@
   (flushTo [this buf] (flushTo this buf 0))
   (flushTo [_this buf ptr] (System/arraycopy arr 0 buf ptr bytesWritten))
   (toByteArray [_this]
-    (if (== bytesWritten (alength arr))
+    (if (== bytesWritten cap)
       arr
       (java.util.Arrays/copyOf arr bytesWritten)))
   IBufferWriter
@@ -93,25 +194,146 @@
   (getBytesWritten [_this] bytesWritten)
   (notifyBytesWritten [this n] (set! (.-bytesWritten this) (+ bytesWritten n)))
   (writeByte [this byte]
-    (when (== bytesWritten (alength arr))
-      (let [bigger (byte-array (max 8 (* 2 (alength arr))))]
-        (System/arraycopy arr 0 bigger 0 bytesWritten)
-        (set! (.-arr this) bigger)))
-    (aset arr bytesWritten byte)
-    (notifyBytesWritten this 1))
+    (let [a (if (== bytesWritten cap)
+              (let [new-cap (max 8 (* 2 cap))
+                    bigger (byte-array new-cap)]
+                (System/arraycopy arr 0 bigger 0 bytesWritten)
+                (set! (.-arr this) bigger)
+                (set! (.-cap this) new-cap)
+                bigger)
+              arr)]
+      (aset a bytesWritten byte)
+      (set! (.-bytesWritten this) (inc bytesWritten))))
   (writeBytes [this bytes] (writeBytes this bytes 0 (alength bytes)))
   (writeBytes [this bytes offset length]
-    (let [needed (+ bytesWritten length)]
-      (when (> needed (alength arr))
-        (let [bigger (byte-array (max needed (* 2 (alength arr))))]
-          (System/arraycopy arr 0 bigger 0 bytesWritten)
-          (set! (.-arr this) bigger)))
-      (System/arraycopy bytes offset arr bytesWritten length)
-      (notifyBytesWritten this length))))
+    (let [needed (+ bytesWritten length)
+          a (if (> needed cap)
+              (let [new-cap (max needed (* 2 cap))
+                    bigger (byte-array new-cap)]
+                (System/arraycopy arr 0 bigger 0 bytesWritten)
+                (set! (.-arr this) bigger)
+                (set! (.-cap this) new-cap)
+                bigger)
+              arr)]
+      (System/arraycopy bytes offset a bytesWritten length)
+      (set! (.-bytesWritten this) needed))))
 
-(defn byte-stream [] (BytesOutputStream. (byte-array 32) 0))
+(defn- bos-grow!
+  ^bytes [^BytesOutputStream bos ^bytes arr pos needed]
+  (let [new-cap (max needed (* 2 (.-cap bos)))
+        bigger (byte-array new-cap)]
+    (System/arraycopy arr 0 bigger 0 pos)
+    (set! (.-arr bos) bigger)
+    (set! (.-cap bos) new-cap)
+    bigger))
 
-(defn with-capacity [n] (BytesOutputStream. (byte-array (max 1 (int n))) 0))
+(defn bos-write-byte!
+  [^BytesOutputStream bos b]
+  (let [pos (.-bytesWritten bos)
+        arr (.-arr bos)
+        needed (inc pos)
+        a (if (> needed (.-cap bos)) (bos-grow! bos arr pos needed) arr)]
+    (aset a pos b)
+    (set! (.-bytesWritten bos) needed)))
+
+(defn bos-write-bytes!
+  [^BytesOutputStream bos ^bytes bs off len]
+  (let [pos (.-bytesWritten bos)
+        arr (.-arr bos)
+        needed (+ pos len)
+        a (if (> needed (.-cap bos)) (bos-grow! bos arr pos needed) arr)]
+    (System/arraycopy bs off a pos len)
+    (set! (.-bytesWritten bos) needed)))
+
+(defn bos-write-2!
+  [^BytesOutputStream bos b0 b1]
+  (let [pos (.-bytesWritten bos)
+        arr (.-arr bos)
+        needed (+ pos 2)
+        a (if (> needed (.-cap bos)) (bos-grow! bos arr pos needed) arr)]
+    (aset a pos b0)
+    (aset a (+ pos 1) b1)
+    (set! (.-bytesWritten bos) needed)))
+
+(defn bos-write-3!
+  [^BytesOutputStream bos b0 b1 b2]
+  (let [pos (.-bytesWritten bos)
+        arr (.-arr bos)
+        needed (+ pos 3)
+        a (if (> needed (.-cap bos)) (bos-grow! bos arr pos needed) arr)]
+    (aset a pos b0)
+    (aset a (+ pos 1) b1)
+    (aset a (+ pos 2) b2)
+    (set! (.-bytesWritten bos) needed)))
+
+(defn bos-write-4!
+  [^BytesOutputStream bos b0 b1 b2 b3]
+  (let [pos (.-bytesWritten bos)
+        arr (.-arr bos)
+        needed (+ pos 4)
+        a (if (> needed (.-cap bos)) (bos-grow! bos arr pos needed) arr)]
+    (aset a pos b0)
+    (aset a (+ pos 1) b1)
+    (aset a (+ pos 2) b2)
+    (aset a (+ pos 3) b3)
+    (set! (.-bytesWritten bos) needed)))
+
+(defn bos-write-5!
+  [^BytesOutputStream bos b0 b1 b2 b3 b4]
+  (let [pos (.-bytesWritten bos)
+        arr (.-arr bos)
+        needed (+ pos 5)
+        a (if (> needed (.-cap bos)) (bos-grow! bos arr pos needed) arr)]
+    (aset a pos b0)
+    (aset a (+ pos 1) b1)
+    (aset a (+ pos 2) b2)
+    (aset a (+ pos 3) b3)
+    (aset a (+ pos 4) b4)
+    (set! (.-bytesWritten bos) needed)))
+
+(defn bos-write-6!
+  [^BytesOutputStream bos b0 b1 b2 b3 b4 b5]
+  (let [pos (.-bytesWritten bos)
+        arr (.-arr bos)
+        needed (+ pos 6)
+        a (if (> needed (.-cap bos)) (bos-grow! bos arr pos needed) arr)]
+    (aset a pos b0)
+    (aset a (+ pos 1) b1)
+    (aset a (+ pos 2) b2)
+    (aset a (+ pos 3) b3)
+    (aset a (+ pos 4) b4)
+    (aset a (+ pos 5) b5)
+    (set! (.-bytesWritten bos) needed)))
+
+(defn bos-write-8!
+  [^BytesOutputStream bos b0 b1 b2 b3 b4 b5 b6 b7]
+  (let [pos (.-bytesWritten bos)
+        arr (.-arr bos)
+        needed (+ pos 8)
+        a (if (> needed (.-cap bos)) (bos-grow! bos arr pos needed) arr)]
+    (aset a pos b0)
+    (aset a (+ pos 1) b1)
+    (aset a (+ pos 2) b2)
+    (aset a (+ pos 3) b3)
+    (aset a (+ pos 4) b4)
+    (aset a (+ pos 5) b5)
+    (aset a (+ pos 6) b6)
+    (aset a (+ pos 7) b7)
+    (set! (.-bytesWritten bos) needed)))
+
+(defn bos-to-byte-array
+  ^bytes [^BytesOutputStream bos]
+  (let [arr (.-arr bos)
+        n (.-bytesWritten bos)]
+    (if (== n (.-cap bos))
+      arr
+      (java.util.Arrays/copyOf arr n))))
+
+(defn byte-stream [] (BytesOutputStream. (byte-array 256) 256 0))
+
+(defn with-capacity [n]
+  (let [c (max 1 (int n))]
+    (BytesOutputStream. (byte-array c) c 0)))
 
 (deftype BufferWriter [^bytes backing ^long backing-offset ^:unsynchronized-mutable ^long bytesWritten]
   IBuffer
@@ -126,18 +348,20 @@
   (getBytesWritten [_this] bytesWritten)
   (notifyBytesWritten [this n] (set! (.-bytesWritten this) (+ bytesWritten n)))
   (writeByte [this byte]
-    (if (room? this 1)
-      (do (aset backing (+ backing-offset bytesWritten) byte)
-          (notifyBytesWritten this 1)
-          this)
-      (throw (ex-info "BufferWriter out of room" {}))))
+    (let [idx (+ backing-offset bytesWritten)]
+      (if (< idx (alength backing))
+        (do (aset backing idx byte)
+            (set! (.-bytesWritten this) (inc bytesWritten))
+            this)
+        (throw (ex-info "BufferWriter out of room" {})))))
   (writeBytes [this bytes] (writeBytes this bytes 0 (alength bytes)))
   (writeBytes [this bytes offset length]
-    (if (room? this length)
-      (do (System/arraycopy bytes offset backing (+ backing-offset bytesWritten) length)
-          (notifyBytesWritten this length)
-          this)
-      (throw (ex-info "BufferWriter out of room" {})))))
+    (let [idx (+ backing-offset bytesWritten)]
+      (if (<= (+ idx length) (alength backing))
+        (do (System/arraycopy bytes offset backing idx length)
+            (set! (.-bytesWritten this) (+ bytesWritten length))
+            this)
+        (throw (ex-info "BufferWriter out of room" {}))))))
 
 (defn readable-buffer
   "Build a BufferReader over a collection of bytes."
@@ -145,7 +369,8 @@
   ([backing backing-offset]
    (cond
      (bytes? backing)
-     (BufferReader. backing (long (or backing-offset 0)) 0)
+     (let [off (long (or backing-offset 0))]
+       (BufferReader. backing off (alength ^bytes backing) off))
 
      (satisfies? IBufferReader backing)
      backing

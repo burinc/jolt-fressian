@@ -87,7 +87,7 @@
          length (alength bytes)]
      (w/writeTag writer "utf8" 2)
      (w/writeCount writer length)
-     (rawOut/writeRawBytes (.-raw-out ^fress.writer.FressianWriter writer) bytes 0 length))))
+     (rawOut/write-bytes! (.-raw-out ^fress.writer.FressianWriter writer) bytes 0 length))))
 
 (defn write-tag
   "for use in custom write handlers"
@@ -202,7 +202,7 @@
     (w/writeObject writer obj)
     (when footer?
       (w/writeFooter writer))
-    (buf/toByteArray bos)))
+    (buf/bos-to-byte-array bos)))
 
 (defn write
   "Convenience method for writing a single object.  Returns a
@@ -213,14 +213,14 @@
    (let [bos (buf/byte-stream)
          writer (w/writer* bos nil nil false 0)]
      (w/writeObject writer obj)
-     (buf/toByteArray bos)))
+     (buf/bos-to-byte-array bos)))
   ([obj opts]
    (if (map? opts)
      (write-with-opts obj opts)
      (let [bos (buf/byte-stream)
            writer (w/writer bos opts)]
        (w/writeObject writer obj)
-       (buf/toByteArray bos))))
+       (buf/bos-to-byte-array bos))))
   ([obj k v & more]
    (if more
      (write-with-opts obj (apply hash-map k v more))
@@ -229,25 +229,25 @@
          :handlers
          (let [writer (w/writer* bos v nil false 0)]
            (w/writeObject writer obj)
-           (buf/toByteArray bos))
+           (buf/bos-to-byte-array bos))
 
          :footer?
          (let [footer? (boolean v)
                writer (w/writer* bos nil nil footer? 0)]
            (w/writeObject writer obj)
            (when footer? (w/writeFooter writer))
-           (buf/toByteArray bos))
+           (buf/bos-to-byte-array bos))
 
          :record->name
          (let [writer (w/writer* bos nil v false 0)]
            (w/writeObject writer obj)
-           (buf/toByteArray bos))
+           (buf/bos-to-byte-array bos))
 
          :checksum?
          (let [writer (w/writer* bos nil nil (boolean v) 0)]
            (w/writeObject writer obj)
-           (buf/toByteArray bos))
+           (buf/bos-to-byte-array bos))
 
          (let [writer (w/writer bos k v)]
            (w/writeObject writer obj)
-           (buf/toByteArray bos)))))))
+           (buf/bos-to-byte-array bos)))))))

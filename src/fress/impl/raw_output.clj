@@ -47,15 +47,18 @@
   ^long [f]
   (Float/floatToRawIntBits (float f)))
 
-(defn- write-msb-bytes!
-  "Write the low nbytes of v, most-significant byte first."
+(defn- write-msb-bytes-proto!
+  "Fallback: write the low nbytes of v through IRawOutput, MSB first."
   [rawout v nbytes]
   (loop [shift (* 8 (dec nbytes))]
     (when (>= shift 0)
       (writeRawByte rawout (bit-and (bit-shift-right v shift) 0xFF))
       (recur (- shift 8)))))
 
-(deftype RawOutput [out checksum]
+(declare write-byte! write-bytes! write-int16! write-int24! write-int32!
+         write-int40! write-int48! write-int64! write-float! write-double!)
+
+(deftype RawOutput [out checksum ^boolean bos?]
   IRawOutput
   (getChecksum [_this] (if (nil? checksum) 0 @checksum))
 
@@ -65,27 +68,168 @@
 
   (getByte [_this index] (buf/getByte out index))
 
-  (getBytesWritten [_this] (buf/getBytesWritten out))
+  (getBytesWritten [_this]
+    (if bos?
+      (.-bytesWritten ^fress.impl.buffer.BytesOutputStream out)
+      (buf/getBytesWritten out)))
 
-  (writeRawByte [_this b]
-    (buf/writeByte out b)
-    (when checksum (adler/update! checksum b)))
+  (writeRawByte [this b] (write-byte! this b))
 
-  (writeRawBytes [this bytes] (writeRawBytes this bytes 0 (alength bytes)))
+  (writeRawBytes [this bytes] (write-bytes! this bytes 0 (alength ^bytes bytes)))
 
-  (writeRawBytes [_this bytes offset length]
-    (buf/writeBytes out bytes offset length)
-    (when checksum (adler/update! checksum bytes offset length)))
+  (writeRawBytes [this bytes offset length] (write-bytes! this bytes offset length))
 
-  (writeRawInt16 [this i] (write-msb-bytes! this i 2))
-  (writeRawInt24 [this i] (write-msb-bytes! this i 3))
-  (writeRawInt32 [this i] (write-msb-bytes! this i 4))
-  (writeRawInt40 [this i] (write-msb-bytes! this i 5))
-  (writeRawInt48 [this i] (write-msb-bytes! this i 6))
-  (writeRawInt64 [this i] (write-msb-bytes! this i 8))
+  (writeRawInt16 [this i] (write-int16! this i))
+  (writeRawInt24 [this i] (write-int24! this i))
+  (writeRawInt32 [this i] (write-int32! this i))
+  (writeRawInt40 [this i] (write-int40! this i))
+  (writeRawInt48 [this i] (write-int48! this i))
+  (writeRawInt64 [this i] (write-int64! this i))
 
-  (writeRawFloat [this f] (write-msb-bytes! this (float->bits f) 4))
-  (writeRawDouble [this d] (write-msb-bytes! this (double->bits d) 8)))
+  (writeRawFloat [this f] (write-float! this f))
+  (writeRawDouble [this d] (write-double! this d)))
+
+(defn bytes-written
+  ^long [raw]
+  (if (instance? RawOutput raw)
+    (let [^RawOutput r raw]
+      (if (.-bos? r)
+        (.-bytesWritten ^fress.impl.buffer.BytesOutputStream (.-out r))
+        (buf/getBytesWritten (.-out r))))
+    (getBytesWritten raw)))
+
+(defn get-checksum
+  ^long [raw]
+  (if (instance? RawOutput raw)
+    (let [c (.-checksum ^RawOutput raw)]
+      (if (nil? c) 0 @c))
+    (getChecksum raw)))
+
+(defn write-byte!
+  [raw b]
+  (if (instance? RawOutput raw)
+    (let [^RawOutput r raw
+          out (.-out r)
+          checksum (.-checksum r)]
+      (if (.-bos? r)
+        (buf/bos-write-byte! out b)
+        (buf/writeByte out b))
+      (when checksum (adler/update-byte! checksum b)))
+    (writeRawByte raw b)))
+
+(defn write-bytes!
+  [raw ^bytes bs off len]
+  (if (instance? RawOutput raw)
+    (let [^RawOutput r raw
+          out (.-out r)
+          checksum (.-checksum r)]
+      (if (.-bos? r)
+        (buf/bos-write-bytes! out bs off len)
+        (buf/writeBytes out bs off len))
+      (when checksum (adler/update-bytes! checksum bs off len)))
+    (writeRawBytes raw bs off len)))
+
+(defn write-int16!
+  [raw i]
+  (if (and (instance? RawOutput raw) (.-bos? ^RawOutput raw))
+    (let [^RawOutput r raw
+          ^fress.impl.buffer.BytesOutputStream bos (.-out r)
+          checksum (.-checksum r)
+          pos (.-bytesWritten bos)]
+      (buf/bos-write-2! bos
+                        (bit-and (bit-shift-right i 8) 0xFF)
+                        (bit-and i 0xFF))
+      (when checksum (adler/update-bytes! checksum (.-arr bos) pos 2)))
+    (write-msb-bytes-proto! raw i 2)))
+
+(defn write-int24!
+  [raw i]
+  (if (and (instance? RawOutput raw) (.-bos? ^RawOutput raw))
+    (let [^RawOutput r raw
+          ^fress.impl.buffer.BytesOutputStream bos (.-out r)
+          checksum (.-checksum r)
+          pos (.-bytesWritten bos)]
+      (buf/bos-write-3! bos
+                        (bit-and (bit-shift-right i 16) 0xFF)
+                        (bit-and (bit-shift-right i 8) 0xFF)
+                        (bit-and i 0xFF))
+      (when checksum (adler/update-bytes! checksum (.-arr bos) pos 3)))
+    (write-msb-bytes-proto! raw i 3)))
+
+(defn write-int32!
+  [raw i]
+  (if (and (instance? RawOutput raw) (.-bos? ^RawOutput raw))
+    (let [^RawOutput r raw
+          ^fress.impl.buffer.BytesOutputStream bos (.-out r)
+          checksum (.-checksum r)
+          pos (.-bytesWritten bos)]
+      (buf/bos-write-4! bos
+                        (bit-and (bit-shift-right i 24) 0xFF)
+                        (bit-and (bit-shift-right i 16) 0xFF)
+                        (bit-and (bit-shift-right i 8) 0xFF)
+                        (bit-and i 0xFF))
+      (when checksum (adler/update-bytes! checksum (.-arr bos) pos 4)))
+    (write-msb-bytes-proto! raw i 4)))
+
+(defn write-int40!
+  [raw i]
+  (if (and (instance? RawOutput raw) (.-bos? ^RawOutput raw))
+    (let [^RawOutput r raw
+          ^fress.impl.buffer.BytesOutputStream bos (.-out r)
+          checksum (.-checksum r)
+          pos (.-bytesWritten bos)]
+      (buf/bos-write-5! bos
+                        (bit-and (bit-shift-right i 32) 0xFF)
+                        (bit-and (bit-shift-right i 24) 0xFF)
+                        (bit-and (bit-shift-right i 16) 0xFF)
+                        (bit-and (bit-shift-right i 8) 0xFF)
+                        (bit-and i 0xFF))
+      (when checksum (adler/update-bytes! checksum (.-arr bos) pos 5)))
+    (write-msb-bytes-proto! raw i 5)))
+
+(defn write-int48!
+  [raw i]
+  (if (and (instance? RawOutput raw) (.-bos? ^RawOutput raw))
+    (let [^RawOutput r raw
+          ^fress.impl.buffer.BytesOutputStream bos (.-out r)
+          checksum (.-checksum r)
+          pos (.-bytesWritten bos)]
+      (buf/bos-write-6! bos
+                        (bit-and (bit-shift-right i 40) 0xFF)
+                        (bit-and (bit-shift-right i 32) 0xFF)
+                        (bit-and (bit-shift-right i 24) 0xFF)
+                        (bit-and (bit-shift-right i 16) 0xFF)
+                        (bit-and (bit-shift-right i 8) 0xFF)
+                        (bit-and i 0xFF))
+      (when checksum (adler/update-bytes! checksum (.-arr bos) pos 6)))
+    (write-msb-bytes-proto! raw i 6)))
+
+(defn write-int64!
+  [raw i]
+  (if (and (instance? RawOutput raw) (.-bos? ^RawOutput raw))
+    (let [^RawOutput r raw
+          ^fress.impl.buffer.BytesOutputStream bos (.-out r)
+          checksum (.-checksum r)
+          pos (.-bytesWritten bos)]
+      (buf/bos-write-8! bos
+                        (bit-and (bit-shift-right i 56) 0xFF)
+                        (bit-and (bit-shift-right i 48) 0xFF)
+                        (bit-and (bit-shift-right i 40) 0xFF)
+                        (bit-and (bit-shift-right i 32) 0xFF)
+                        (bit-and (bit-shift-right i 24) 0xFF)
+                        (bit-and (bit-shift-right i 16) 0xFF)
+                        (bit-and (bit-shift-right i 8) 0xFF)
+                        (bit-and i 0xFF))
+      (when checksum (adler/update-bytes! checksum (.-arr bos) pos 8)))
+    (write-msb-bytes-proto! raw i 8)))
+
+(defn write-float!
+  [raw f]
+  (write-int32! raw (float->bits f)))
+
+(defn write-double!
+  [raw d]
+  (write-int64! raw (double->bits d)))
 
 (defn raw-output
   ([] (raw-output nil))
@@ -93,4 +237,4 @@
   ([out {:keys [offset checksum?]}]
    (let [out (buf/writable-buffer out offset)
          checksum (when checksum? (adler/adler32))]
-     (RawOutput. out checksum))))
+     (RawOutput. out checksum (instance? fress.impl.buffer.BytesOutputStream out)))))

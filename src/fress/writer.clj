@@ -116,49 +116,49 @@
       (<= 58 s 64)
       (do
         (when (< n -1)
-          (rawOut/writeRawByte raw (+ codes/INT_PACKED_2_ZERO (bit-shift-right n 8))))
-        (rawOut/writeRawByte raw n))
+          (rawOut/write-byte! raw (+ codes/INT_PACKED_2_ZERO (bit-shift-right n 8))))
+        (rawOut/write-byte! raw n))
 
       (<= 52 s 57)
       (do
-        (rawOut/writeRawByte raw (+ codes/INT_PACKED_2_ZERO (bit-shift-right n 8)))
-        (rawOut/writeRawByte raw n))
+        (rawOut/write-byte! raw (+ codes/INT_PACKED_2_ZERO (bit-shift-right n 8)))
+        (rawOut/write-byte! raw n))
 
       (<= 45 s 51)
       (do
-        (rawOut/writeRawByte raw (+ codes/INT_PACKED_3_ZERO (bit-shift-right n 16)))
-        (rawOut/writeRawInt16 raw n))
+        (rawOut/write-byte! raw (+ codes/INT_PACKED_3_ZERO (bit-shift-right n 16)))
+        (rawOut/write-int16! raw n))
 
       (<= 39 s 44)
       (do
-        (rawOut/writeRawByte raw (+ codes/INT_PACKED_4_ZERO (bit-shift-right n 24)))
-        (rawOut/writeRawInt24 raw n))
+        (rawOut/write-byte! raw (+ codes/INT_PACKED_4_ZERO (bit-shift-right n 24)))
+        (rawOut/write-int24! raw n))
 
       (<= 31 s 38)
       (do
-        (rawOut/writeRawByte raw (+ codes/INT_PACKED_5_ZERO (bit-shift-right n 32)))
-        (rawOut/writeRawInt32 raw n))
+        (rawOut/write-byte! raw (+ codes/INT_PACKED_5_ZERO (bit-shift-right n 32)))
+        (rawOut/write-int32! raw n))
 
       (<= 23 s 30)
       (do
-        (rawOut/writeRawByte raw (+ codes/INT_PACKED_6_ZERO (bit-shift-right n 40)))
-        (rawOut/writeRawInt40 raw n))
+        (rawOut/write-byte! raw (+ codes/INT_PACKED_6_ZERO (bit-shift-right n 40)))
+        (rawOut/write-int40! raw n))
 
       (<= 15 s 22)
       (do
-        (rawOut/writeRawByte raw (+ codes/INT_PACKED_7_ZERO (bit-shift-right n 48)))
-        (rawOut/writeRawInt48 raw n))
+        (rawOut/write-byte! raw (+ codes/INT_PACKED_7_ZERO (bit-shift-right n 48)))
+        (rawOut/write-int48! raw n))
 
       :else
       (do
-        (writeCode wtr codes/INT)
-        (rawOut/writeRawInt64 raw n)))))
+        (rawOut/write-byte! raw codes/INT)
+        (rawOut/write-int64! raw n)))))
 
 (defn internalWriteFooter [wrt length]
   (let [raw-out (.-raw-out wrt)]
-    (rawOut/writeRawInt32 raw-out codes/FOOTER_MAGIC)
-    (rawOut/writeRawInt32 raw-out length)
-    (rawOut/writeRawInt32 raw-out (rawOut/getChecksum raw-out))))
+    (rawOut/write-int32! raw-out codes/FOOTER_MAGIC)
+    (rawOut/write-int32! raw-out length)
+    (rawOut/write-int32! raw-out (rawOut/get-checksum raw-out))))
 
 (defn defaultWriteString
   "Encode the whole string to UTF-8 up front (jolt's byte-array already does
@@ -169,81 +169,82 @@
   piece uses STRING_CHUNK+count."
   [this s]
   (let [bytes (byte-array (str s))
-        total (alength bytes)]
+        total (alength bytes)
+        raw (.-raw-out this)]
     (loop [off 0]
       (let [remaining (- total off)
             chunk-len (min remaining ranges/BYTE_CHUNK_SIZE)
             final? (= (+ off chunk-len) total)]
         (cond
           (and final? (< chunk-len ranges/STRING_PACKED_LENGTH_END))
-          (writeCode this (+ codes/STRING_PACKED_LENGTH_START chunk-len))
+          (rawOut/write-byte! raw (+ codes/STRING_PACKED_LENGTH_START chunk-len))
 
           final?
-          (do (writeCode this codes/STRING) (writeCount this chunk-len))
+          (do (rawOut/write-byte! raw codes/STRING) (internalWriteInt this chunk-len))
 
           :else
-          (do (writeCode this codes/STRING_CHUNK) (writeInt this chunk-len)))
-        (rawOut/writeRawBytes (.-raw-out this) bytes off chunk-len)
+          (do (rawOut/write-byte! raw codes/STRING_CHUNK) (internalWriteInt this chunk-len)))
+        (rawOut/write-bytes! raw bytes off chunk-len)
         (when-not final?
           (recur (+ off chunk-len)))))))
 
 (deftype FressianWriter [out raw-out ^:unsynchronized-mutable priorityCache
                          ^:unsynchronized-mutable structCache lookup]
   IFressianWriter
-  (writeCode [_this code] (rawOut/writeRawByte raw-out code))
+  (writeCode [_this code] (rawOut/write-byte! raw-out code))
 
-  (writeCount [this n] (writeInt this n))
+  (writeCount [this n] (internalWriteInt this n))
 
-  (writeNull [this] (writeCode this codes/NULL))
+  (writeNull [_this] (rawOut/write-byte! raw-out codes/NULL))
 
   (writeBoolean [this b]
     (if (nil? b)
-      (writeNull this)
-      (writeCode this (if b codes/TRUE codes/FALSE)))
+      (rawOut/write-byte! raw-out codes/NULL)
+      (rawOut/write-byte! raw-out (if b codes/TRUE codes/FALSE)))
     this)
 
   (writeInt [this i]
     (if (nil? i)
-      (writeNull this)
+      (rawOut/write-byte! raw-out codes/NULL)
       (internalWriteInt this i))
     this)
 
   (writeFloat [this f]
-    (writeCode this codes/FLOAT)
-    (rawOut/writeRawFloat raw-out f)
+    (rawOut/write-byte! raw-out codes/FLOAT)
+    (rawOut/write-float! raw-out f)
     this)
 
   (writeDouble [this d]
     (cond
-      (== d 0.0) (writeCode this codes/DOUBLE_0)
-      (== d 1.0) (writeCode this codes/DOUBLE_1)
-      :else (do (writeCode this codes/DOUBLE)
-                 (rawOut/writeRawDouble raw-out d)))
+      (== d 0.0) (rawOut/write-byte! raw-out codes/DOUBLE_0)
+      (== d 1.0) (rawOut/write-byte! raw-out codes/DOUBLE_1)
+      :else (do (rawOut/write-byte! raw-out codes/DOUBLE)
+                (rawOut/write-double! raw-out d)))
     this)
 
   (writeBytes [this bytes]
     (if (nil? bytes)
-      (writeNull this)
+      (rawOut/write-byte! raw-out codes/NULL)
       (writeBytes this bytes 0 (alength bytes)))
     this)
 
   (writeBytes [this bytes offset length]
     (if (< length ranges/BYTES_PACKED_LENGTH_END)
       (do
-        (rawOut/writeRawByte raw-out (+ codes/BYTES_PACKED_LENGTH_START length))
-        (rawOut/writeRawBytes raw-out bytes offset length))
+        (rawOut/write-byte! raw-out (+ codes/BYTES_PACKED_LENGTH_START length))
+        (rawOut/write-bytes! raw-out bytes offset length))
       (loop [len length
              off offset]
         (if (< ranges/BYTE_CHUNK_SIZE len)
           (do
-            (writeCode this codes/BYTES_CHUNK)
-            (writeCount this ranges/BYTE_CHUNK_SIZE)
-            (rawOut/writeRawBytes raw-out bytes off ranges/BYTE_CHUNK_SIZE)
+            (rawOut/write-byte! raw-out codes/BYTES_CHUNK)
+            (internalWriteInt this ranges/BYTE_CHUNK_SIZE)
+            (rawOut/write-bytes! raw-out bytes off ranges/BYTE_CHUNK_SIZE)
             (recur (- len ranges/BYTE_CHUNK_SIZE) (+ off ranges/BYTE_CHUNK_SIZE)))
           (do
-            (writeCode this codes/BYTES)
-            (writeCount this len)
-            (rawOut/writeRawBytes raw-out bytes off len)))))
+            (rawOut/write-byte! raw-out codes/BYTES)
+            (internalWriteInt this len)
+            (rawOut/write-bytes! raw-out bytes off len)))))
     this)
 
   (writeString [this s] (defaultWriteString this s))
@@ -297,54 +298,54 @@
 
   (writeList [this lst]
     (if (nil? lst)
-      (writeNull this)
+      (rawOut/write-byte! raw-out codes/NULL)
       (let [length (count lst)]
         (if (< length ranges/LIST_PACKED_LENGTH_END)
-          (rawOut/writeRawByte raw-out (+ length codes/LIST_PACKED_LENGTH_START))
+          (rawOut/write-byte! raw-out (+ length codes/LIST_PACKED_LENGTH_START))
           (do
-            (writeCode this codes/LIST)
-            (writeCount this length)))
+            (rawOut/write-byte! raw-out codes/LIST)
+            (internalWriteInt this length)))
         (doseq [item lst]
           (writeObject this item))))
     this)
 
   (beginOpenList [this]
-    (if-not (zero? (rawOut/getBytesWritten raw-out))
+    (if-not (zero? (rawOut/bytes-written raw-out))
       (throw (ex-info "openList must be called from the top level, outside any footer context." {}))
-      (writeCode this codes/BEGIN_OPEN_LIST))
+      (rawOut/write-byte! raw-out codes/BEGIN_OPEN_LIST))
     this)
 
   (beginClosedList [this]
-    (writeCode this codes/BEGIN_CLOSED_LIST)
+    (rawOut/write-byte! raw-out codes/BEGIN_CLOSED_LIST)
     this)
 
   (endList [this]
-    (writeCode this codes/END_COLLECTION)
+    (rawOut/write-byte! raw-out codes/END_COLLECTION)
     this)
 
   (writeTag [this tag component-count]
     (if-let [shortcut-code (get codes/tag->code tag)]
-      (writeCode this shortcut-code)
+      (rawOut/write-byte! raw-out shortcut-code)
       (let [index (hop/oldIndex (getStructCache this) tag)]
         (cond
           (== index -1)
           (do
-            (writeCode this codes/STRUCTTYPE)
+            (rawOut/write-byte! raw-out codes/STRUCTTYPE)
             ;; cannot control how keys are written on JVM so leaving as default
             (defaultWriteString this tag)
-            (writeInt this component-count))
+            (internalWriteInt this component-count))
 
           (< index ranges/STRUCT_CACHE_PACKED_END)
-          (writeCode this (+ codes/STRUCT_CACHE_PACKED_START index))
+          (rawOut/write-byte! raw-out (+ codes/STRUCT_CACHE_PACKED_START index))
 
           :else
           (do
-            (writeCode this codes/STRUCT) ;<= when cache length exceeds packing
-            (writeInt this index)))))
+            (rawOut/write-byte! raw-out codes/STRUCT) ;<= when cache length exceeds packing
+            (internalWriteInt this index)))))
     this)
 
   (writeFooter [this]
-    (internalWriteFooter this (rawOut/getBytesWritten raw-out))
+    (internalWriteFooter this (rawOut/bytes-written raw-out))
     (clearCaches this)
     this))
 
