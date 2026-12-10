@@ -1,7 +1,6 @@
-{;; jolt.ffi/write takes the value BEFORE the offset as of jolt 0.8.0, and the
- ;; two spellings are both integers — an older runtime writes to the wrong
- ;; place rather than failing. Declare the floor so it refuses instead.
- :jolt/min-version "0.8.0"
+{;; Double/doubleToRawLongBits, Double/longBitsToDouble, Float/floatToRawIntBits,
+ ;; and Float/intBitsToFloat landed in jolt 0.8.16.
+ :jolt/min-version "0.8.16"
 
  :paths ["src" "test"]
 

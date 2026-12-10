@@ -21,11 +21,9 @@
   fixed-width `long` ops in real Clojure, not bignum ops, and jolt matches
   that exactly, including the shift-amount-mod-64 JVM quirk.)
 
-  Float/double decode bit-puns through jolt.ffi the same way fress.impl.raw-output
-  bit-puns on the write side — see that namespace's docstring."
+  Float/double decode uses Double/longBitsToDouble and Float/intBitsToFloat."
   (:require [fress.impl.adler32 :as adler]
-            [fress.impl.buffer :as buf]
-            [jolt.ffi :as ffi]))
+            [fress.impl.buffer :as buf]))
 
 (defprotocol IRawInput
   (readRawByte [this])
@@ -46,19 +44,11 @@
 
 (defn- bits->double
   ^double [bits]
-  (let [p (ffi/alloc 8)]
-    (try
-      (ffi/write p :int64 bits 0)
-      (ffi/read p :double 0)
-      (finally (ffi/free p)))))
+  (Double/longBitsToDouble bits))
 
 (defn- bits->float
   ^double [bits]
-  (let [p (ffi/alloc 4)]
-    (try
-      (ffi/write p :int32 bits 0)
-      (ffi/read p :float 0)
-      (finally (ffi/free p)))))
+  (Float/intBitsToFloat (unchecked-int bits)))
 
 (defn- read-unsigned-msb
   "Read nbytes, most-significant byte first, accumulating via plain
