@@ -21,11 +21,10 @@
   fixed-width `long` ops in real Clojure, not bignum ops, and jolt matches
   that exactly, including the shift-amount-mod-64 JVM quirk.)
 
-  Float/double decode bit-puns through jolt.ffi the same way fress.impl.raw-output
-  bit-puns on the write side — see that namespace's docstring."
+  Float/double decode uses Double/longBitsToDouble and Float/intBitsToFloat."
   (:require [fress.impl.adler32 :as adler]
-            [fress.impl.buffer :as buf]
-            [jolt.ffi :as ffi]))
+            [fress.impl.buffer :as buf])
+  (:import [java.nio.charset StandardCharsets]))
 
 (defprotocol IRawInput
   (readRawByte [this])
@@ -46,45 +45,34 @@
 
 (defn- bits->double
   ^double [bits]
-  (let [p (ffi/alloc 8)]
-    (try
-      (ffi/write p :int64 bits 0)
-      (ffi/read p :double 0)
-      (finally (ffi/free p)))))
+  (Double/longBitsToDouble bits))
 
 (defn- bits->float
   ^double [bits]
-  (let [p (ffi/alloc 4)]
-    (try
-      (ffi/write p :int32 bits 0)
-      (ffi/read p :float 0)
-      (finally (ffi/free p)))))
+  (Float/intBitsToFloat (unchecked-int bits)))
 
-(defn- read-unsigned-msb
-  "Read nbytes, most-significant byte first, accumulating via plain
-  bit-shift-left/+. For nbytes <= 6 this is the correct unsigned value
-  (upstream's own contract for readRawInt32/40/48); for nbytes = 8 the natural
-  64-bit long wraparound lands on the correctly-SIGNED value instead — see the
-  namespace docstring."
+(defn- read-unsigned-msb-proto
+  "Fallback: read nbytes through IRawInput, MSB first."
   [rawin nbytes]
   (loop [i 0 acc 0]
     (if (== i nbytes)
       acc
       (recur (inc i) (+ (bit-shift-left acc 8) (readRawByte rawin))))))
 
-(defrecord RawInput [in checksum]
+(declare read-byte! read-int16! read-int24! read-int32! read-int40! read-int48!
+         read-int64! read-float! read-double! read-fully! validate-checksum!)
+
+(deftype RawInput [in checksum ^boolean br?]
   IRawInput
-  (getBytesRead [_this] (buf/getBytesRead in))
+  (getBytesRead [_this]
+    (if br?
+      (- (.-pos ^fress.impl.buffer.BufferReader in)
+         (.-backing-offset ^fress.impl.buffer.BufferReader in))
+      (buf/getBytesRead in)))
 
-  (readRawByte [_this]
-    (let [b (buf/readUnsignedByte in)]
-      (when checksum (adler/update! checksum b))
-      b))
+  (readRawByte [this] (read-byte! this))
 
-  (readFully [_this length]
-    (let [bytes (buf/readSignedBytes in length)]
-      (when checksum (adler/update! checksum bytes 0 length))
-      bytes))
+  (readFully [this length] (read-fully! this length))
 
   (reset [_this]
     (buf/reset in)
@@ -92,29 +80,165 @@
 
   (close [_this] nil)
 
-  (readRawInt8 [this] (readRawByte this))
-  (readRawInt16 [this] (read-unsigned-msb this 2))
-  (readRawInt24 [this] (read-unsigned-msb this 3))
-  (readRawInt32 [this] (read-unsigned-msb this 4))
-  (readRawInt40 [this] (read-unsigned-msb this 5))
-  (readRawInt48 [this] (read-unsigned-msb this 6))
-  (readRawInt64 [this] (read-unsigned-msb this 8))
+  (readRawInt8 [this] (read-byte! this))
+  (readRawInt16 [this] (read-int16! this))
+  (readRawInt24 [this] (read-int24! this))
+  (readRawInt32 [this] (read-int32! this))
+  (readRawInt40 [this] (read-int40! this))
+  (readRawInt48 [this] (read-int48! this))
+  (readRawInt64 [this] (read-int64! this))
 
-  (readRawFloat [this] (bits->float (read-unsigned-msb this 4)))
-  (readRawDouble [this] (bits->double (read-unsigned-msb this 8)))
+  (readRawFloat [this] (read-float! this))
+  (readRawDouble [this] (read-double! this))
 
-  (validateChecksum [this]
-    (if (nil? checksum)
-      (readRawInt32 this)
-      (let [calculated @checksum
-            received (readRawInt32 this)]
-        (when (not= calculated received)
-          (throw (ex-info (str "Invalid footer checksum, expected " calculated " got " received)
-                           {:expected calculated :got received})))))))
+  (validateChecksum [this] (validate-checksum! this)))
+
+(defn bytes-read
+  ^long [raw]
+  (if (instance? RawInput raw)
+    (let [^RawInput r raw]
+      (if (.-br? r)
+        (let [^fress.impl.buffer.BufferReader br (.-in r)]
+          (- (.-pos br) (.-backing-offset br)))
+        (buf/getBytesRead (.-in r))))
+    (getBytesRead raw)))
+
+(defn read-byte!
+  ^long [raw]
+  (if (instance? RawInput raw)
+    (let [^RawInput r raw
+          in (.-in r)
+          checksum (.-checksum r)
+          b (if (.-br? r)
+              (buf/br-read-u8! in)
+              (buf/readUnsignedByte in))]
+      (when checksum (adler/update-byte! checksum b))
+      b)
+    (readRawByte raw)))
+
+(defn read-int16!
+  ^long [raw]
+  (if (and (instance? RawInput raw) (.-br? ^RawInput raw))
+    (let [^RawInput r raw
+          ^fress.impl.buffer.BufferReader br (.-in r)
+          checksum (.-checksum r)
+          start (.-pos br)
+          v (buf/br-read-u16! br)]
+      (when checksum (adler/update-bytes! checksum (.-backing br) start 2))
+      v)
+    (read-unsigned-msb-proto raw 2)))
+
+(defn read-int24!
+  ^long [raw]
+  (if (and (instance? RawInput raw) (.-br? ^RawInput raw))
+    (let [^RawInput r raw
+          ^fress.impl.buffer.BufferReader br (.-in r)
+          checksum (.-checksum r)
+          start (.-pos br)
+          v (buf/br-read-u24! br)]
+      (when checksum (adler/update-bytes! checksum (.-backing br) start 3))
+      v)
+    (read-unsigned-msb-proto raw 3)))
+
+(defn read-int32!
+  ^long [raw]
+  (if (and (instance? RawInput raw) (.-br? ^RawInput raw))
+    (let [^RawInput r raw
+          ^fress.impl.buffer.BufferReader br (.-in r)
+          checksum (.-checksum r)
+          start (.-pos br)
+          v (buf/br-read-u32! br)]
+      (when checksum (adler/update-bytes! checksum (.-backing br) start 4))
+      v)
+    (read-unsigned-msb-proto raw 4)))
+
+(defn read-int40!
+  ^long [raw]
+  (if (and (instance? RawInput raw) (.-br? ^RawInput raw))
+    (let [^RawInput r raw
+          ^fress.impl.buffer.BufferReader br (.-in r)
+          checksum (.-checksum r)
+          start (.-pos br)
+          v (buf/br-read-u40! br)]
+      (when checksum (adler/update-bytes! checksum (.-backing br) start 5))
+      v)
+    (read-unsigned-msb-proto raw 5)))
+
+(defn read-int48!
+  ^long [raw]
+  (if (and (instance? RawInput raw) (.-br? ^RawInput raw))
+    (let [^RawInput r raw
+          ^fress.impl.buffer.BufferReader br (.-in r)
+          checksum (.-checksum r)
+          start (.-pos br)
+          v (buf/br-read-u48! br)]
+      (when checksum (adler/update-bytes! checksum (.-backing br) start 6))
+      v)
+    (read-unsigned-msb-proto raw 6)))
+
+(defn read-int64!
+  ^long [raw]
+  (if (and (instance? RawInput raw) (.-br? ^RawInput raw))
+    (let [^RawInput r raw
+          ^fress.impl.buffer.BufferReader br (.-in r)
+          checksum (.-checksum r)
+          start (.-pos br)
+          v (buf/br-read-i64! br)]
+      (when checksum (adler/update-bytes! checksum (.-backing br) start 8))
+      v)
+    (read-unsigned-msb-proto raw 8)))
+
+(defn read-float!
+  [raw]
+  (bits->float (read-int32! raw)))
+
+(defn read-double!
+  ^double [raw]
+  (bits->double (read-int64! raw)))
+
+(defn read-fully!
+  ^bytes [raw length]
+  (if (instance? RawInput raw)
+    (let [^RawInput r raw
+          in (.-in r)
+          checksum (.-checksum r)
+          bytes (if (.-br? r)
+                  (buf/br-read-bytes! in length)
+                  (buf/readSignedBytes in length))]
+      (when checksum (adler/update-bytes! checksum bytes 0 length))
+      bytes)
+    (readFully raw length)))
+
+(defn read-utf8!
+  ^String [raw length]
+  (if (and (instance? RawInput raw) (.-br? ^RawInput raw))
+    (let [^RawInput r raw
+          ^fress.impl.buffer.BufferReader br (.-in r)
+          checksum (.-checksum r)
+          start (.-pos br)
+          s (buf/br-read-utf8! br length)]
+      (when checksum (adler/update-bytes! checksum (.-backing br) start length))
+      s)
+    (String. ^bytes (read-fully! raw length) StandardCharsets/UTF_8)))
+
+(defn validate-checksum!
+  [raw]
+  (if (instance? RawInput raw)
+    (let [checksum (.-checksum ^RawInput raw)]
+      (if (nil? checksum)
+        (read-int32! raw)
+        (let [calculated @checksum
+              received (read-int32! raw)]
+          (when (not= calculated received)
+            (throw (ex-info (str "Invalid footer checksum, expected " calculated " got " received)
+                             {:expected calculated :got received}))))))
+    (validateChecksum raw)))
 
 (defn raw-input
   ([in] (raw-input in 0))
   ([in start-index] (raw-input in start-index true))
   ([in start-index validate-adler?]
    (let [in (buf/readable-buffer in start-index)]
-     (RawInput. in (when validate-adler? (adler/adler32))))))
+     (RawInput. in
+                (when validate-adler? (adler/adler32))
+                (instance? fress.impl.buffer.BufferReader in)))))

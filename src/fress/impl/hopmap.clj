@@ -37,6 +37,8 @@
   (resize [this])
   (findSlot [this hash]))
 
+(declare _intern _resize _findSlot)
+
 (defn _hash [k]
   (let [h (hash k)]
     (if (zero? h) ; reserve 0 for no-entry
@@ -52,12 +54,13 @@
         hash (_hash k)
         mask (dec (.-cap this))
         bkt0 (bit-and hash mask)
-        bhash0 (aget hopidx (bit-shift-left bkt0 2))]
+        slot0 (bit-shift-left bkt0 2)
+        bhash0 (aget hopidx slot0)]
     (if (zero? bhash0)
       -1
-      (let [key-index0 (aget hopidx (inc (bit-shift-left bkt0 2)))
+      (let [key-index0 (aget hopidx (inc slot0))
             bkey0 (aget keys key-index0)]
-        (if (and (= hash bhash0) (= k bkey0))
+        (if (and (== hash bhash0) (or (identical? k bkey0) (= k bkey0)))
           key-index0
           (loop [bkt (bit-and (inc bkt0) mask)]
             (let [slot (+ (bit-shift-left bkt 2) 2)
@@ -66,26 +69,31 @@
                 -1
                 (let [key-index (aget hopidx (inc slot))
                       bkey (aget keys key-index)]
-                  (if (and (= hash bhash) (= bkey k))
+                  (if (and (== hash bhash) (or (identical? bkey k) (= bkey k)))
                     key-index
                     (recur (bit-and (inc bkt) mask))))))))))))
 
 (defn _clear [this]
   (set! (.-count this) 0)
-  (dotimes [i (.-cap this)]
-    (aset (.-keys this) i nil))
-  (let [cap2 (bit-shift-left (.-cap this) 2)]
+  (let [keys (.-keys this)
+        hopidx (.-hopidx this)
+        cap (.-cap this)
+        cap2 (bit-shift-left cap 2)]
+    (dotimes [i cap]
+      (aset keys i nil))
     (dotimes [i cap2]
-      (aset (.-hopidx this) i 0))))
+      (aset hopidx i 0))))
 
 (defn- intern-at! [this slot hash k]
-  (let [i (.-count this)]
-    (aset (.-hopidx this) slot hash)
-    (aset (.-hopidx this) (inc slot) i)
+  (let [i (.-count this)
+        hopidx (.-hopidx this)
+        next-count (inc i)]
+    (aset hopidx slot hash)
+    (aset hopidx (inc slot) i)
     (aset (.-keys this) i k)
-    (set! (.-count this) (inc (.-count this)))
-    (when (== (.-count this) (.-cap this))
-      (resize this))
+    (set! (.-count this) next-count)
+    (when (== next-count (.-cap this))
+      (_resize this))
     i))
 
 (defn _oldIndex
@@ -96,10 +104,15 @@
    @return the integer associated with k or -1"
   [this k]
   (let [countBefore (.-count this)
-        index (intern this k)]
+        index (_intern this k)]
     (if (== countBefore (.-count this))
       index ; already present
       -1)))
+
+(defn old-index!
+  "Direct non-protocol entry point for InterleavedIndexHopMap."
+  [this k]
+  (_oldIndex this k))
 
 (defn _intern
   "Puts k in the map (if not present) and assigns and returns the index associated with it
@@ -112,11 +125,14 @@
         hash (_hash k)
         mask (dec (.-cap this))
         bkt0 (bit-and hash mask)
-        bhash0 (aget hopidx (bit-shift-left bkt0 2))]
+        slot0 (bit-shift-left bkt0 2)
+        bhash0 (aget hopidx slot0)]
     (if (zero? bhash0)
-      (intern-at! this (bit-shift-left bkt0 2) hash k)
-      (let [key-index0 (aget hopidx (inc (bit-shift-left bkt0 2)))]
-        (if (and (== hash bhash0) (= k (aget keys key-index0)))
+      (intern-at! this slot0 hash k)
+      (let [key-index0 (aget hopidx (inc slot0))]
+        (if (and (== hash bhash0)
+                 (let [bkey0 (aget keys key-index0)]
+                   (or (identical? k bkey0) (= k bkey0))))
           key-index0
           (loop [bkt (bit-and (inc bkt0) mask)]
             (let [slot (+ (bit-shift-left bkt 2) 2)
@@ -124,8 +140,9 @@
               (cond
                 (zero? bhash) (intern-at! this slot hash k)
                 (== hash bhash)
-                (let [key-index (aget hopidx (inc slot))]
-                  (if (= k (aget keys key-index))
+                (let [key-index (aget hopidx (inc slot))
+                      bkey (aget keys key-index)]
+                  (if (or (identical? k bkey) (= k bkey))
                     key-index
                     (recur (bit-and (inc bkt) mask))))
                 :else (recur (bit-and (inc bkt) mask))))))))))
@@ -135,9 +152,10 @@
   (let [hopidx (.-hopidx this)
         mask (dec (.-cap this))
         bkt0 (bit-and hash mask)
-        bhash0 (aget hopidx (bit-shift-left bkt0 2))]
+        slot0 (bit-shift-left bkt0 2)
+        bhash0 (aget hopidx slot0)]
     (if (zero? bhash0)
-      (bit-shift-left bkt0 2)
+      slot0
       (loop [bkt (bit-and (inc bkt0) mask)]
         (let [slot (+ (bit-shift-left bkt 2) 2)
               bhash (aget hopidx slot)]
@@ -150,18 +168,20 @@
   (let [oldhops (.-hopidx this)
         old-keys (.-keys this)
         new-cap (bit-shift-left (.-cap this) 1)
-        new-keys (object-array new-cap)]
+        new-keys (object-array new-cap)
+        new-hops (int-array (* 2 (alength oldhops)))]
     (System/arraycopy old-keys 0 new-keys 0 (alength old-keys))
-    (set! (.-hopidx this) (int-array (* 2 (alength oldhops))))
+    (set! (.-hopidx this) new-hops)
     (set! (.-cap this) new-cap)
     (set! (.-keys this) new-keys)
-    (loop [slot 0]
-      (when (< slot (alength oldhops))
-        (let [item (aget oldhops slot)
-              new-slot (findSlot this item)]
-          (aset (.-hopidx this) new-slot item)
-          (aset (.-hopidx this) (inc new-slot) (aget oldhops (inc slot)))
-          (recur (+ 2 slot)))))))
+    (loop [slot 0 len (alength oldhops)]
+      (when (< slot len)
+        (let [item (aget oldhops slot)]
+          (when-not (zero? item)
+            (let [new-slot (_findSlot this item)]
+              (aset new-hops new-slot item)
+              (aset new-hops (inc new-slot) (aget oldhops (inc slot)))))
+          (recur (+ 2 slot) len))))))
 
 (deftype InterleavedIndexHopMap
   [^:unsynchronized-mutable ^long cap
