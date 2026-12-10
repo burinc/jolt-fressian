@@ -158,8 +158,22 @@
 (defn read
   "Convenience method for reading a single fressian object.
    Takes same options as create-reader"
-  [readable & options]
-  (r/readObject (apply create-reader readable options)))
+  ([readable]
+   (r/readObject (r/reader* readable nil false nil nil)))
+  ([readable opts]
+   (if (map? opts)
+     (r/readObject (r/reader* readable (:handlers opts) (:checksum? opts) (:offset opts) (:name->map-ctor opts)))
+     (r/readObject (r/reader readable opts))))
+  ([readable k v & more]
+   (r/readObject
+     (if more
+       (apply r/reader readable k v more)
+       (case k
+         :handlers (r/reader* readable v false nil nil)
+         :checksum? (r/reader* readable nil v nil nil)
+         :offset (r/reader* readable nil false v nil)
+         :name->map-ctor (r/reader* readable nil false nil v)
+         (r/reader readable k v))))))
 
 (defn read-batch
   "Read a fressian reader fully (until eof), returning a (possibly empty)
@@ -180,16 +194,60 @@
     (read-batch in)
     (read-batch (apply create-reader in options))))
 
+(defn- write-with-opts [obj opts]
+  (let [footer? (:footer? opts)
+        checksum? (if (contains? opts :checksum?) (:checksum? opts) (boolean footer?))
+        bos (buf/byte-stream)
+        writer (w/writer* bos (:handlers opts) (:record->name opts) checksum? (:offset opts))]
+    (w/writeObject writer obj)
+    (when footer?
+      (w/writeFooter writer))
+    (buf/toByteArray bos)))
+
 (defn write
   "Convenience method for writing a single object.  Returns a
    byte-array. Options are the same as for create-reader,
    with one additional option :footer? {bool}, if specified will
    write a fressian footer after writing the object."
-  [obj & options]
-  (let [{:keys [footer?]} (when options (apply hash-map options))
-        bos (buf/byte-stream)
-        writer (apply create-writer bos options)]
-    (w/writeObject writer obj)
-    (when footer?
-      (w/writeFooter writer))
-    (buf/toByteArray bos)))
+  ([obj]
+   (let [bos (buf/byte-stream)
+         writer (w/writer* bos nil nil false 0)]
+     (w/writeObject writer obj)
+     (buf/toByteArray bos)))
+  ([obj opts]
+   (if (map? opts)
+     (write-with-opts obj opts)
+     (let [bos (buf/byte-stream)
+           writer (w/writer bos opts)]
+       (w/writeObject writer obj)
+       (buf/toByteArray bos))))
+  ([obj k v & more]
+   (if more
+     (write-with-opts obj (apply hash-map k v more))
+     (let [bos (buf/byte-stream)]
+       (case k
+         :handlers
+         (let [writer (w/writer* bos v nil false 0)]
+           (w/writeObject writer obj)
+           (buf/toByteArray bos))
+
+         :footer?
+         (let [footer? (boolean v)
+               writer (w/writer* bos nil nil footer? 0)]
+           (w/writeObject writer obj)
+           (when footer? (w/writeFooter writer))
+           (buf/toByteArray bos))
+
+         :record->name
+         (let [writer (w/writer* bos nil v false 0)]
+           (w/writeObject writer obj)
+           (buf/toByteArray bos))
+
+         :checksum?
+         (let [writer (w/writer* bos nil nil (boolean v) 0)]
+           (w/writeObject writer obj)
+           (buf/toByteArray bos))
+
+         (let [writer (w/writer bos k v)]
+           (w/writeObject writer obj)
+           (buf/toByteArray bos)))))))

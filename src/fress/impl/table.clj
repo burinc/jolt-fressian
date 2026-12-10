@@ -74,3 +74,4 @@
 
 (defn from-array [arr] (let [a (vec arr)] (HandlerTable. a (index-map a))))
 (defn from-table [t] (HandlerTable. (.-a ^HandlerTable t) (.-m ^HandlerTable t)))
+(defn as-map [t] (.-m ^HandlerTable t))

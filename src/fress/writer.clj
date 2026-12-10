@@ -527,15 +527,22 @@
      "Object[]" writeObjectArray
      "char" writeChar]))
 
+(defn- build-inh-pairs [handlers]
+  (into []
+        (keep (fn [[k v]] (when (class? k) [k v])))
+        (partition 2 (table/entries handlers))))
+
 (defn build-inheritance-lookup [handlers]
-  (let [classes (filter class? (table/entries handlers))]
+  (let [pairs (build-inh-pairs handlers)
+        n (count pairs)]
     (fn [o]
-      (loop [classes classes]
-        (when (seq classes)
-          (let [c (first classes)]
+      (loop [i 0]
+        (when (< i n)
+          (let [pair (nth pairs i)
+                c (nth pair 0)]
             (if (instance? c o)
-              (table/?get handlers c)
-              (recur (rest classes)))))))))
+              (nth pair 1)
+              (recur (inc i)))))))))
 
 (defn- type-key
   "Handler-table lookup key for obj's type — the class itself, except for an
@@ -547,22 +554,110 @@
       (.getName ^Class c)
       c)))
 
-(defn build-handler-lookup
-  [user-handlers rec->tag]
-  (let [handlers (if (empty? user-handlers)
-                   default-write-handlers
-                   (table/add-handlers (table/from-table default-write-handlers) user-handlers))
-        inh-lookup (build-inheritance-lookup handlers)]
+(def ^:private default-concrete-handlers
+  (hash-map
+    (class {}) writeMap
+    (class (into {} (for [i (range 16)] [i i]))) writeMap
+    (class []) writeList
+    (class #{}) writeSet
+    (class (list 1)) writeList
+    (class ()) writeList))
+
+(def ^:private no-handler (Object.))
+(def ^:private max-resolved-cache-size 512)
+(def ^:private max-handler-cache-entries 32)
+
+(defn- make-lookup-fn
+  [base-map resolved-atom inh-lookup custom-record-writer rec->tag]
+  (let [record-fn (if custom-record-writer
+                    (fn [wrt rec] (custom-record-writer wrt rec rec->tag))
+                    (fn [wrt rec] (writeRecord wrt rec rec->tag)))]
     (fn [tag obj]
       (if (some? tag)
-        (table/?get handlers tag)
-        (if (record? obj)
-          (or (table/?get handlers (type-key obj))
-              (if-let [custom-writer (table/?get handlers "record")]
-                (fn [wrt rec] (custom-writer wrt rec rec->tag))
-                (fn [wrt rec] (writeRecord wrt rec rec->tag))))
-          (or (table/?get handlers (type-key obj))
-              (inh-lookup obj)))))))
+        (get base-map tag)
+        (let [k (type-key obj)
+              h (get @resolved-atom k)]
+          (if (some? h)
+            (when-not (identical? h no-handler) h)
+            (if (record? obj)
+              record-fn
+              (let [found (inh-lookup obj)]
+                (when (< (count @resolved-atom) max-resolved-cache-size)
+                  (swap! resolved-atom assoc k (if (some? found) found no-handler)))
+                found))))))))
+
+(defn- make-write-bundle
+  [normalized-handlers seed-concrete?]
+  (let [handlers (if (empty? normalized-handlers)
+                   default-write-handlers
+                   (table/add-handlers (table/from-table default-write-handlers) normalized-handlers))
+        base-map (table/as-map handlers)
+        initial-resolved (if seed-concrete?
+                           (merge base-map default-concrete-handlers)
+                           base-map)
+        resolved-atom (atom initial-resolved)
+        inh-lookup (build-inheritance-lookup handlers)
+        custom-record-writer (get base-map "record")
+        default-lookup (make-lookup-fn base-map resolved-atom inh-lookup custom-record-writer nil)]
+    {:base-map base-map
+     :resolved-atom resolved-atom
+     :inh-lookup inh-lookup
+     :custom-record-writer custom-record-writer
+     :default-lookup default-lookup}))
+
+(def ^:private default-write-bundle
+  (make-write-bundle nil true))
+
+(def ^:private write-bundle-cache
+  (atom {:last-k nil :last-v nil :entries []}))
+
+(defn- lookup-bundle-entry [entries k]
+  (loop [i 0 n (count entries)]
+    (when (< i n)
+      (let [e (nth entries i)]
+        (if (identical? (nth e 0) k)
+          (nth e 1)
+          (recur (inc i) n))))))
+
+(defn- cache-bundle! [cache-atom k v]
+  (swap! cache-atom
+         (fn [{:keys [entries]}]
+           (let [entries (if (>= (count entries) max-handler-cache-entries)
+                           (subvec entries 1)
+                           entries)]
+             {:last-k k
+              :last-v v
+              :entries (conj entries [k v])})))
+  v)
+
+(declare normalize-handlers valid-user-handlers?)
+
+(defn- get-write-bundle [raw-handlers]
+  (if (empty? raw-handlers)
+    (do
+      (when (some? raw-handlers)
+        (assert (valid-user-handlers? raw-handlers) "invalid write handler shape"))
+      default-write-bundle)
+    (let [c @write-bundle-cache]
+      (if (identical? raw-handlers (:last-k c))
+        (:last-v c)
+        (or (lookup-bundle-entry (:entries c) raw-handlers)
+            (let [normalized (normalize-handlers raw-handlers)]
+              (assert (valid-user-handlers? normalized) "invalid write handler shape")
+              (cache-bundle! write-bundle-cache raw-handlers (make-write-bundle normalized false))))))))
+
+(defn build-handler-lookup
+  [user-handlers rec->tag]
+  (let [bundle (if (empty? user-handlers)
+                 default-write-bundle
+                 (make-write-bundle user-handlers false))]
+    (if (nil? rec->tag)
+      (:default-lookup bundle)
+      (make-lookup-fn (:base-map bundle)
+                      (:resolved-atom bundle)
+                      (:inh-lookup bundle)
+                      (:custom-record-writer bundle)
+                      rec->tag))))
 
 (defn valid-handler-key?
   "singular or coll of constructors and string tags"
@@ -594,14 +689,23 @@
              {}
              user-handlers))
 
+(defn writer*
+  "Direct non-varargs writer constructor used by fress.api/write and writer."
+  [out handlers record->name checksum? offset]
+  (let [bundle (get-write-bundle handlers)
+        _ (when record->name (assert (valid-record->name? record->name)))
+        lookup-fn (if (nil? record->name)
+                    (:default-lookup bundle)
+                    (make-lookup-fn (:base-map bundle)
+                                    (:resolved-atom bundle)
+                                    (:inh-lookup bundle)
+                                    (:custom-record-writer bundle)
+                                    record->name))
+        raw-out (rawOut/raw-output out {:offset (or offset 0) :checksum? checksum?})]
+    (FressianWriter. out raw-out nil nil lookup-fn)))
+
 (defn writer
   "Create a writer that combines userHandlers with the normal type handlers
    built into Fressian."
   [out & {:keys [handlers record->name checksum? offset]}]
-  (let [handlers (some-> handlers normalize-handlers)]
-    (when handlers (assert (valid-user-handlers? handlers) "invalid write handler shape"))
-    (when record->name (assert (valid-record->name? record->name)))
-    (let [lookup-fn (build-handler-lookup handlers record->name)
-          checksum? (if (some? checksum?) checksum? true)
-          raw-out (rawOut/raw-output out {:offset (or offset 0) :checksum? checksum?})]
-      (FressianWriter. out raw-out nil nil lookup-fn))))
+  (writer* out handlers record->name (if (some? checksum?) checksum? true) offset))

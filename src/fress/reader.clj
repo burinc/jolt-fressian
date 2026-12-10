@@ -530,16 +530,76 @@
      "bigint" readBigInt
      "bigdec" readBigDecimal]))
 
-(defn build-lookup
-  [user-handlers name->map-ctor]
+(def ^:private max-read-handler-cache-entries 32)
+
+(defn- make-read-lookup
+  [handlers-map name->map-ctor]
+  (let [effective-map (if (contains? handlers-map "record")
+                        handlers-map
+                        (assoc handlers-map "record"
+                               (fn [rdr tag field-count]
+                                 (readRecord rdr tag field-count name->map-ctor))))]
+    (fn lookup [_rdr tag]
+      (get effective-map tag))))
+
+(defn- make-read-bundle [user-handlers]
   (let [handlers (if (empty? user-handlers)
                    default-read-handlers
-                   (table/add-handlers (table/from-table default-read-handlers) user-handlers))]
-    (fn lookup [_rdr tag]
-      (if (= "record" tag)
-        (or (table/?get handlers "record")
-            (fn [rdr tag field-count] (readRecord rdr tag field-count name->map-ctor)))
-        (table/?get handlers tag)))))
+                   (table/add-handlers (table/from-table default-read-handlers) user-handlers))
+        handlers-map (table/as-map handlers)
+        default-lookup (make-read-lookup handlers-map nil)]
+    {:handlers-map handlers-map
+     :default-lookup default-lookup}))
+
+(def ^:private default-read-bundle
+  (make-read-bundle nil))
+
+(def ^:private read-bundle-cache
+  (atom {:last-k nil :last-v nil :entries []}))
+
+(defn- lookup-read-bundle-entry [entries k]
+  (loop [i 0 n (count entries)]
+    (when (< i n)
+      (let [e (nth entries i)]
+        (if (identical? (nth e 0) k)
+          (nth e 1)
+          (recur (inc i) n))))))
+
+(defn- cache-read-bundle! [k v]
+  (swap! read-bundle-cache
+         (fn [{:keys [entries]}]
+           (let [entries (if (>= (count entries) max-read-handler-cache-entries)
+                           (subvec entries 1)
+                           entries)]
+             {:last-k k
+              :last-v v
+              :entries (conj entries [k v])})))
+  v)
+
+(declare valid-user-handlers?)
+
+(defn- get-read-bundle [user-handlers]
+  (if (empty? user-handlers)
+    (do
+      (when (some? user-handlers)
+        (assert (valid-user-handlers? user-handlers)))
+      default-read-bundle)
+    (let [c @read-bundle-cache]
+      (if (identical? user-handlers (:last-k c))
+        (:last-v c)
+        (or (lookup-read-bundle-entry (:entries c) user-handlers)
+            (do
+              (assert (valid-user-handlers? user-handlers))
+              (cache-read-bundle! user-handlers (make-read-bundle user-handlers))))))))
+
+(defn build-lookup
+  [user-handlers name->map-ctor]
+  (let [bundle (if (empty? user-handlers)
+                 default-read-bundle
+                 (make-read-bundle user-handlers))]
+    (if (nil? name->map-ctor)
+      (:default-lookup bundle)
+      (make-read-lookup (:handlers-map bundle) name->map-ctor))))
 
 (defn valid-handler-key?
   [k]
@@ -557,16 +617,22 @@
        (every? string? (keys m))
        (every? fn? (vals m))))
 
+(defn reader*
+  "Direct non-varargs reader constructor used by fress.api/read and reader."
+  [in handlers checksum? offset name->map-ctor]
+  (let [bundle (get-read-bundle handlers)
+        _ (when name->map-ctor
+            (assert (valid-name->map-ctor? name->map-ctor)))
+        _ (when offset
+            (assert (util/valid-pointer? offset) "fress.reader/reader given invalid pointer as offset"))
+        offset (or offset 0)
+        lookup (if (nil? name->map-ctor)
+                 (:default-lookup bundle)
+                 (make-read-lookup (:handlers-map bundle) name->map-ctor))
+        raw-in (rawIn/raw-input in offset (boolean checksum?))]
+    (FressianReader. in raw-in lookup nil nil)))
+
 (defn reader
   [in & {:keys [handlers checksum? offset name->map-ctor]
          :or {handlers nil, checksum? false}}]
-  (when handlers
-    (assert (valid-user-handlers? handlers)))
-  (when name->map-ctor
-    (assert (valid-name->map-ctor? name->map-ctor)))
-  (when offset
-    (assert (util/valid-pointer? offset) "fress.reader/reader given invalid pointer as offset"))
-  (let [offset (or offset 0)
-        lookup (build-lookup handlers name->map-ctor)
-        raw-in (rawIn/raw-input in offset checksum?)]
-    (FressianReader. in raw-in lookup nil nil)))
+  (reader* in handlers checksum? offset name->map-ctor))
