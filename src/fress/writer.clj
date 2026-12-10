@@ -330,6 +330,12 @@
             (write-byte! wtr codes/GET_PRIORITY_CACHE)
             (internalWriteInt wtr index)))))))
 
+(def ^:private array-map-class (class {}))
+(def ^:private hash-map-class (class (into {} (for [i (range 16)] [i i]))))
+(def ^:private vector-class (class []))
+(def ^:private hash-set-class (class #{}))
+(def ^:private bigint-class (class 18446744073709551615))
+
 (defn write-object!
   "Direct non-protocol writeObject for FressianWriter."
   [wtr o]
@@ -351,14 +357,33 @@
       (symbol? o) (write-named-code! wtr codes/SYM o)
       (integer? o) (write-bigint wtr o)
       :else (write-via-lookup! wtr nil o false))
-    (write-via-lookup! wtr nil o false))
+    (if (.-fast-concrete? wtr)
+      (cond
+        (keyword? o) (write-named-code! wtr codes/KEY o)
+        (string? o) (defaultWriteString wtr o)
+        (nil? o) (write-byte! wtr codes/NULL)
+        (boolean? o) (write-byte! wtr (if o codes/TRUE codes/FALSE))
+        (symbol? o) (write-named-code! wtr codes/SYM o)
+        (instance? java.util.UUID o) (writeUUID wtr o)
+        :else
+        (let [c (class o)]
+          (cond
+            (identical? c Long) (internalWriteInt wtr o)
+            (identical? c Double) (write-double! wtr o)
+            (or (identical? c array-map-class) (identical? c hash-map-class)) (writeMap wtr o)
+            (identical? c vector-class) (write-list! wtr o)
+            (identical? c hash-set-class) (writeSet wtr o)
+            (identical? c java.util.Date) (writeInst wtr o)
+            (identical? c bigint-class) (write-bigint wtr o)
+            :else (write-via-lookup! wtr nil o false))))
+      (write-via-lookup! wtr nil o false)))
   wtr)
 
 (defn write-object-cached!
   [wtr o cache?]
   (if (not cache?)
     (write-object! wtr o)
-    (if (and (.-fast-defaults? wtr) (string? o))
+    (if (and (or (.-fast-defaults? wtr) (.-fast-concrete? wtr)) (string? o))
       (do (write-cached-string! wtr o) wtr)
       (do (write-via-lookup! wtr nil o true) wtr))))
 
@@ -380,7 +405,7 @@
           (write-object! wtr item)))))
   wtr)
 
-(deftype FressianWriter [out raw-out fast-bos ^boolean fast-defaults?
+(deftype FressianWriter [out raw-out fast-bos ^boolean fast-defaults? ^boolean fast-concrete?
                          ^:unsynchronized-mutable priorityCache
                          ^:unsynchronized-mutable structCache lookup]
   IFressianWriter
@@ -542,7 +567,7 @@
 
 (defn- write-named-code! [wtr code s]
   (write-byte! wtr code)
-  (if (.-fast-defaults? wtr)
+  (if (or (.-fast-defaults? wtr) (.-fast-concrete? wtr))
     (do
       (write-cached-string! wtr (namespace s))
       (write-cached-string! wtr (name s)))
@@ -552,7 +577,7 @@
 
 (defn- writeNamed [tag wtr s]
   (writeTag wtr tag 2)
-  (if (.-fast-defaults? wtr)
+  (if (or (.-fast-defaults? wtr) (.-fast-concrete? wtr))
     (do
       (write-cached-string! wtr (namespace s))
       (write-cached-string! wtr (name s)))
@@ -749,10 +774,10 @@
 
 (def ^:private default-concrete-handlers
   (hash-map
-    (class {}) writeMap
-    (class (into {} (for [i (range 16)] [i i]))) writeMap
-    (class []) writeList
-    (class #{}) writeSet
+    array-map-class writeMap
+    hash-map-class writeMap
+    vector-class writeList
+    hash-set-class writeSet
     (class (list 1)) writeList
     (class ()) writeList))
 
@@ -784,6 +809,12 @@
    {} (into {} (for [i (range 16)] [i i])) [] #{}
    (java.util.UUID. 0 0) (java.util.Date. 0) 'a])
 
+(defn- flatten-handler-keys [normalized-handlers]
+  (mapcat (fn [k] (if (coll? k) k [k])) (keys normalized-handlers)))
+
+(defn- has-non-string-key? [normalized-handlers]
+  (boolean (some (complement string?) (flatten-handler-keys normalized-handlers))))
+
 (defn- overrides-fast-defaults? [normalized-handlers]
   (boolean
     (some (fn [k]
@@ -792,7 +823,7 @@
               (string? k) false
               (class? k) (some #(instance? k %) fast-path-samples)
               :else true))
-          (mapcat (fn [k] (if (coll? k) k [k])) (keys normalized-handlers)))))
+          (flatten-handler-keys normalized-handlers))))
 
 (defn- make-write-bundle
   [normalized-handlers seed-concrete?]
@@ -801,7 +832,9 @@
                    (table/add-handlers (table/from-table default-write-handlers) normalized-handlers))
         base-map (table/as-map handlers)
         fast-defaults? (or (empty? normalized-handlers)
-                           (not (overrides-fast-defaults? normalized-handlers)))
+                           (not (has-non-string-key? normalized-handlers)))
+        fast-concrete? (and (not fast-defaults?)
+                            (not (overrides-fast-defaults? normalized-handlers)))
         initial-resolved (if seed-concrete?
                            (merge base-map default-concrete-handlers)
                            base-map)
@@ -814,7 +847,8 @@
      :inh-lookup inh-lookup
      :custom-record-writer custom-record-writer
      :default-lookup default-lookup
-     :fast-defaults? fast-defaults?}))
+     :fast-defaults? fast-defaults?
+     :fast-concrete? fast-concrete?}))
 
 (def ^:private default-write-bundle
   (make-write-bundle nil true))
@@ -917,7 +951,10 @@
                             (instance? fress.impl.raw_output.RawOutput raw-out)
                             (.-bos? ^fress.impl.raw_output.RawOutput raw-out))
                    (.-out ^fress.impl.raw_output.RawOutput raw-out))]
-    (FressianWriter. out raw-out fast-bos (boolean (:fast-defaults? bundle)) nil nil lookup-fn)))
+    (FressianWriter. out raw-out fast-bos
+                     (boolean (:fast-defaults? bundle))
+                     (boolean (:fast-concrete? bundle))
+                     nil nil lookup-fn)))
 
 (defn writer
   "Create a writer that combines userHandlers with the normal type handlers

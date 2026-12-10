@@ -1,6 +1,7 @@
-{;; Double/doubleToRawLongBits, Double/longBitsToDouble, Float/floatToRawIntBits,
- ;; and Float/intBitsToFloat landed in jolt 0.8.16.
- :jolt/min-version "0.8.16"
+{;; Uses Double/Float raw bit ops (jolt 0.8.16+) and 4-arg String UTF-8 slice
+ ;; decoding with StandardCharsets; oldest runtime verified by the test suite
+ ;; is jolt 0.8.27.
+ :jolt/min-version "0.8.27"
 
  :paths ["src" "test"]
 

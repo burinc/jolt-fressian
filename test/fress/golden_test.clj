@@ -301,6 +301,102 @@
                         [:custom-key ns nm]))}]
       (is (= [:custom-key "foo" "bar"] (api/read (api/write :foo/bar) :handlers rh))))))
 
+(deftype BoxMap [m]
+  clojure.lang.IPersistentMap
+  (assoc [_ k v] (BoxMap. (assoc m k v)))
+  (assocEx [_ k v] (BoxMap. (assoc m k v)))
+  (without [_ k] (BoxMap. (dissoc m k)))
+  clojure.lang.Associative
+  (containsKey [_ k] (contains? m k))
+  (entryAt [_ k] (find m k))
+  clojure.lang.ILookup
+  (valAt [_ k] (get m k))
+  (valAt [_ k nf] (get m k nf))
+  clojure.lang.IPersistentCollection
+  (count [_] (count m))
+  (cons [_ o] (BoxMap. (conj m o)))
+  (empty [_] (BoxMap. {}))
+  (equiv [_ o] (= m o))
+  clojure.lang.Seqable
+  (seq [_] (seq m)))
+
+(deftest custom-handlers-for-collection-subtypes-test
+  (testing "sorted-map custom handler preserves tag while leaving plain maps default"
+    (let [wh {clojure.lang.PersistentTreeMap
+              {"sorted-map" (fn [wtr m]
+                              (api/write-tag wtr "sorted-map" 1)
+                              (w/writeList wtr (mapcat identity m)))}}
+          rh {"sorted-map" (fn [rdr _ _] (apply sorted-map (api/read-object rdr)))}
+          sm (sorted-map :b 2 :a 1)
+          bytes (api/write sm :handlers wh)
+          tagged (api/read bytes)
+          nested (api/read (api/write {:plain {:x 1} :sorted sm} :handlers wh))]
+      (is (= "sorted-map" (:tag tagged)))
+      (is (= [[:a 1 :b 2]] (vec (:value tagged))))
+      (is (= sm (api/read bytes :handlers rh)))
+      (is (instance? clojure.lang.PersistentTreeMap (api/read bytes :handlers rh)))
+      (is (= {:x 1} (:plain nested)))
+      (is (= "sorted-map" (:tag (:sorted nested))))))
+  (testing "sorted-set custom handler preserves tag while leaving plain sets default"
+    (let [wh {clojure.lang.PersistentTreeSet
+              {"sorted-set" (fn [wtr s]
+                              (api/write-tag wtr "sorted-set" 1)
+                              (w/writeList wtr s))}}
+          rh {"sorted-set" (fn [rdr _ _] (apply sorted-set (api/read-object rdr)))}
+          ss (sorted-set 3 1 2)
+          bytes (api/write ss :handlers wh)
+          tagged (api/read bytes)
+          nested (api/read (api/write {:plain #{1 2} :sorted ss} :handlers wh))]
+      (is (= "sorted-set" (:tag tagged)))
+      (is (= [[1 2 3]] (vec (:value tagged))))
+      (is (= ss (api/read bytes :handlers rh)))
+      (is (instance? clojure.lang.PersistentTreeSet (api/read bytes :handlers rh)))
+      (is (= #{1 2} (:plain nested)))
+      (is (= "sorted-set" (:tag (:sorted nested))))))
+  (testing "MapEntry custom handler preserves tag while leaving plain vectors default"
+    (let [wh {clojure.lang.MapEntry
+              {"map-entry" (fn [wtr e]
+                             (api/write-tag wtr "map-entry" 2)
+                             (api/write-object wtr (key e))
+                             (api/write-object wtr (val e)))}}
+          rh {"map-entry" (fn [rdr _ _]
+                            (let [k (api/read-object rdr)
+                                  v (api/read-object rdr)]
+                              (clojure.lang.MapEntry. k v)))}
+          me (first {:a 1})
+          bytes (api/write me :handlers wh)
+          tagged (api/read bytes)
+          nested (api/read (api/write {:plain [1 2] :entry me} :handlers wh))]
+      (is (= "map-entry" (:tag tagged)))
+      (is (= [:a 1] (vec (:value tagged))))
+      (is (= me (api/read bytes :handlers rh)))
+      (is (instance? clojure.lang.MapEntry (api/read bytes :handlers rh)))
+      (is (= [1 2] (:plain nested)))
+      (is (= "map-entry" (:tag (:entry nested))))))
+  (testing "SubVector custom handler preserves tag while leaving plain vectors default"
+    (let [sv (subvec [10 20 30 40] 1 3)
+          wh {(class sv)
+              {"subvec" (fn [wtr v]
+                          (api/write-tag wtr "subvec" 1)
+                          (w/writeList wtr v))}}
+          bytes (api/write sv :handlers wh)
+          tagged (api/read bytes)
+          nested (api/read (api/write {:plain [1 2] :sub sv} :handlers wh))]
+      (is (= "subvec" (:tag tagged)))
+      (is (= [[20 30]] (vec (:value tagged))))
+      (is (= [1 2] (:plain nested)))
+      (is (= "subvec" (:tag (:sub nested))))))
+  (testing "custom deftype implementing IPersistentMap uses its handler"
+    (let [bm (BoxMap. {:x 1})
+          wh {(class bm)
+              {"box-map" (fn [wtr x]
+                           (api/write-tag wtr "box-map" 1)
+                           (api/write-object wtr (.-m ^BoxMap x)))}}
+          nested (api/read (api/write {:plain {:a 1} :box bm} :handlers wh))]
+      (is (= {:a 1} (:plain nested)))
+      (is (= "box-map" (:tag (:box nested))))
+      (is (= [{:x 1}] (vec (:value (:box nested))))))))
+
 (deftest keyword-cache-collisions-and-reset-test
   (testing "multiple namespaces sharing the same keyword name"
     (let [v [:a/id :b/id :id :a/id :b/id :id :c/id :a/name :b/name :name]]
