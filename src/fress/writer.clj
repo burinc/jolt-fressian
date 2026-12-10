@@ -295,7 +295,7 @@
       (and (string? o) (zero? (count o)))
       (and (number? o) (or (== 0.0 o) (== 1.0 o)))))
 
-(defn- do-write! [wtr tag o handler cache?]
+(defn- do-write! [wtr _tag o handler cache?]
   (if (or (not cache?) (should-skip-cache? o))
     (handler wtr o)
     (let [index (hop/old-index! (priority-cache! wtr) o)]

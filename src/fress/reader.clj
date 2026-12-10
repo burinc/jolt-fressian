@@ -463,7 +463,7 @@
     (when kwNsIdx
       (set! (.-kwNsIdx this) nil)
       (set! (.-kwCache this) nil)))
-  (getHandler- [this tag]
+  (getHandler- [_this tag]
     (let [handler (get handlers-map tag)]
       (if (nil? handler)
         (throw (ex-info (str "no read handler for tag: " (pr-str tag)) {}))
