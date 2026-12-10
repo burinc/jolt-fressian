@@ -222,3 +222,94 @@
       (let [arr (long-array value)]
         (is (arr-eq? (byte-array bytes) (write-bytes arr)))
         (is (arr-eq? arr (roundtrip arr)))))))
+
+(deftest ieee754-edge-cases-test
+  (doseq [d [-1.0 -123.456 Double/MAX_VALUE Double/MIN_VALUE
+             Double/POSITIVE_INFINITY Double/NEGATIVE_INFINITY]]
+    (testing (str "double " d)
+      (is (= (Double/doubleToRawLongBits d)
+             (Double/doubleToRawLongBits (api/read (api/write d)))))))
+  (testing "double NaN"
+    (is (Double/isNaN (api/read (api/write Double/NaN)))))
+  (testing "float-array edge cases"
+    (let [fa (float-array [0.0 -0.0 1.0 -1.0 1.5 -123.5
+                           Float/MAX_VALUE Float/MIN_VALUE
+                           Float/POSITIVE_INFINITY Float/NEGATIVE_INFINITY Float/NaN])
+          got (api/read (api/write fa))]
+      (is (= (alength fa) (alength got)))
+      (dotimes [i (alength fa)]
+        (let [a (aget fa i)
+              b (aget got i)]
+          (if (Double/isNaN a)
+            (is (Double/isNaN b))
+            (is (= (Float/floatToRawIntBits (float a))
+                   (Float/floatToRawIntBits (float b))))))))))
+
+(deftest packed-int-boundaries-test
+  (doseq [n [-9223372036854775808 -562949953421312 -562949953421311
+             -2199023255552 -2199023255551 -8589934592 -8589934591
+             -33554432 -33554431 -524288 -524287 -4096 -4095
+             -64 -63 -2 -1 0 1 63 64 4095 4096 524287 524288
+             33554431 33554432 8589934591 8589934592
+             2199023255551 2199023255552 562949953421311 562949953421312
+             9223372036854775807]]
+    (testing (str "int " n)
+      (is (= n (api/read (api/write n)))))))
+
+(deftest api-footer-checksum-validation-test
+  (let [payload {:a 1 :b "hello world" :c [1.5 2.5] :u (java.util.UUID/randomUUID)}
+        bytes (api/write payload :footer? true)
+        rdr (api/create-reader bytes :checksum? true)]
+    (is (= payload (api/read-object rdr)))
+    (r/validateFooter rdr)
+    (let [corrupted (java.util.Arrays/copyOf bytes (alength bytes))]
+      (aset corrupted 2 (unchecked-byte (bit-xor (aget corrupted 2) 1)))
+      (let [bad-rdr (api/create-reader corrupted :checksum? true)]
+        (is (thrown? Exception
+              (do (api/read-object bad-rdr)
+                  (r/validateFooter bad-rdr))))))))
+
+(deftest custom-handlers-caching-and-override-test
+  (testing "repeated calls with cached custom write/read handlers"
+    (let [wh {java.net.URI {"uri" (fn [wtr u]
+                                    (api/write-tag wtr "uri" 1)
+                                    (api/write-object wtr (str "custom:" u)))}}
+          rh {"uri" (fn [rdr _ _]
+                      (let [s (api/read-object rdr)]
+                        (java.net.URI. (subs s 7))))}
+          u (java.net.URI. "http://example.com/cached")]
+      (dotimes [_ 5]
+        (is (= u (api/read (api/write u :handlers wh) :handlers rh))))))
+  (testing "overriding a fast-path concrete class is not shadowed"
+    (let [wh {String {"up" (fn [wtr s]
+                             (api/write-tag wtr "up" 1)
+                             (w/writeString wtr (.toUpperCase ^String s)))}}
+          rh {"up" (fn [rdr _ _] (api/read-object rdr))}]
+      (is (= [1 "HELLO"] (api/read (api/write [1 "hello"] :handlers wh) :handlers rh)))
+      (is (= {:K "HELLO"} (api/read (api/write {:k "hello"} :handlers wh) :handlers rh)))))
+  (testing "overriding a fast-path interface is not shadowed"
+    (let [wh {clojure.lang.IPersistentMap
+              {"tagged-map" (fn [wtr m]
+                              (api/write-tag wtr "tagged-map" 1)
+                              (api/write-object wtr (vec (sort-by key m))))}}
+          rh {"tagged-map" (fn [rdr _ _] (into {} (api/read-object rdr)))}]
+      (is (= {:a 1 :b 2} (api/read (api/write {:b 2 :a 1} :handlers wh) :handlers rh)))))
+  (testing "overriding a pre-resolved read tag is respected"
+    (let [rh {"key" (fn [rdr _ _]
+                      (let [ns (api/read-object rdr)
+                            nm (api/read-object rdr)]
+                        [:custom-key ns nm]))}]
+      (is (= [:custom-key "foo" "bar"] (api/read (api/write :foo/bar) :handlers rh))))))
+
+(deftest keyword-cache-collisions-and-reset-test
+  (testing "multiple namespaces sharing the same keyword name"
+    (let [v [:a/id :b/id :id :a/id :b/id :id :c/id :a/name :b/name :name]]
+      (is (= v (api/read (api/write v))))))
+  (testing "reset-caches clears reader keyword cache"
+    (let [out (api/byte-stream)
+          wtr (api/create-writer out)]
+      (api/write-object wtr [:x/k :k])
+      (api/reset-caches wtr)
+      (api/write-object wtr [:y/k :z/k :k])
+      (let [rdr (api/create-reader @out)]
+        (is (= [[:x/k :k] [:y/k :z/k :k]] (api/read-batch rdr)))))))
