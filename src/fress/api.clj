@@ -38,7 +38,7 @@
   "Read a single object from a fressian reader."
   [rdr]
   (assert (fressian-reader? rdr))
-  (r/readObject rdr))
+  (r/read-object! rdr))
 
 (defn tagged-object?
   "Returns true if o is a tagged object, which will occur when
@@ -71,10 +71,10 @@
   "Write a single object to a fressian writer."
   ([writer o]
    (assert (fressian-writer? writer))
-   (w/writeObject writer o))
+   (w/write-object! writer o))
   ([writer o cache?]
    (assert (fressian-writer? writer))
-   (w/writeObject writer o cache?)))
+   (w/write-object-cached! writer o cache?)))
 
 (defn write-utf8
   "write a string as raw utf-8 bytes, via the \"utf8\" struct tag rather
@@ -159,13 +159,13 @@
   "Convenience method for reading a single fressian object.
    Takes same options as create-reader"
   ([readable]
-   (r/readObject (r/reader* readable nil false nil nil)))
+   (r/read-object! (r/reader* readable nil false nil nil)))
   ([readable opts]
    (if (map? opts)
-     (r/readObject (r/reader* readable (:handlers opts) (:checksum? opts) (:offset opts) (:name->map-ctor opts)))
-     (r/readObject (r/reader readable opts))))
+     (r/read-object! (r/reader* readable (:handlers opts) (:checksum? opts) (:offset opts) (:name->map-ctor opts)))
+     (r/read-object! (r/reader readable opts))))
   ([readable k v & more]
-   (r/readObject
+   (r/read-object!
      (if more
        (apply r/reader readable k v more)
        (case k
@@ -182,7 +182,7 @@
   (assert (fressian-reader? fin))
   (let [sentinel (Object.)]
     (loop [objects (transient [])]
-      (let [obj (try (r/readObject fin) (catch Exception _e sentinel))]
+      (let [obj (try (r/read-object! fin) (catch Exception _e sentinel))]
         (if (identical? obj sentinel)
           (persistent! objects)
           (recur (conj! objects obj)))))))
@@ -199,7 +199,7 @@
         checksum? (if (contains? opts :checksum?) (:checksum? opts) (boolean footer?))
         bos (buf/byte-stream)
         writer (w/writer* bos (:handlers opts) (:record->name opts) checksum? (:offset opts))]
-    (w/writeObject writer obj)
+    (w/write-object! writer obj)
     (when footer?
       (w/writeFooter writer))
     (buf/bos-to-byte-array bos)))
@@ -212,14 +212,14 @@
   ([obj]
    (let [bos (buf/byte-stream)
          writer (w/writer* bos nil nil false 0)]
-     (w/writeObject writer obj)
+     (w/write-object! writer obj)
      (buf/bos-to-byte-array bos)))
   ([obj opts]
    (if (map? opts)
      (write-with-opts obj opts)
      (let [bos (buf/byte-stream)
            writer (w/writer bos opts)]
-       (w/writeObject writer obj)
+       (w/write-object! writer obj)
        (buf/bos-to-byte-array bos))))
   ([obj k v & more]
    (if more
@@ -228,26 +228,26 @@
        (case k
          :handlers
          (let [writer (w/writer* bos v nil false 0)]
-           (w/writeObject writer obj)
+           (w/write-object! writer obj)
            (buf/bos-to-byte-array bos))
 
          :footer?
          (let [footer? (boolean v)
                writer (w/writer* bos nil nil footer? 0)]
-           (w/writeObject writer obj)
+           (w/write-object! writer obj)
            (when footer? (w/writeFooter writer))
            (buf/bos-to-byte-array bos))
 
          :record->name
          (let [writer (w/writer* bos nil v false 0)]
-           (w/writeObject writer obj)
+           (w/write-object! writer obj)
            (buf/bos-to-byte-array bos))
 
          :checksum?
          (let [writer (w/writer* bos nil nil (boolean v) 0)]
-           (w/writeObject writer obj)
+           (w/write-object! writer obj)
            (buf/bos-to-byte-array bos))
 
          (let [writer (w/writer bos k v)]
-           (w/writeObject writer obj)
+           (w/write-object! writer obj)
            (buf/bos-to-byte-array bos)))))))
