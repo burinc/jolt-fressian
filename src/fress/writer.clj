@@ -97,9 +97,127 @@
          write-object! write-object-cached! write-list! write-tag!
          writeMap writeSet writeInst writeUUID write-bigint write-named-code!)
 
+(defprotocol IWriterFast
+  (writeKeyword- [this kw]))
+
+(deftype KwWriteCache [^objects kws ^ints codes])
+
 (deftype FressianWriter [raw-out fast-bos ^boolean fast-defaults? ^boolean fast-concrete?
                          ^:unsynchronized-mutable priorityCache
-                         ^:unsynchronized-mutable structCache lookup]
+                         ^:unsynchronized-mutable structCache
+                         ^:unsynchronized-mutable lastNs
+                         ^:unsynchronized-mutable ^long lastNsCode
+                         ^:unsynchronized-mutable kwCache
+                         lookup]
+  IWriterFast
+  (writeKeyword- [this kw]
+    (let [^KwWriteCache kc kwCache]
+      (if (and kc
+               (let [slot (bit-and (hash kw) 63)]
+                 (if (identical? (aget ^objects (.-kws kc) slot) kw)
+                   (let [^ints cs (.-codes kc)
+                         off (* slot 2)
+                         c1 (aget cs off)
+                         c2 (aget cs (inc off))]
+                     (if fast-bos
+                       (buf/fastWrite3 fast-bos codes/KEY c1 c2)
+                       (do
+                         (rawOut/write-byte! raw-out codes/KEY)
+                         (rawOut/write-byte! raw-out c1)
+                         (rawOut/write-byte! raw-out c2)))
+                     true)
+                   false)))
+        nil
+        (do
+          (if fast-bos
+            (buf/fastWriteByte fast-bos codes/KEY)
+            (rawOut/write-byte! raw-out codes/KEY))
+          (let [ns-s (namespace kw)
+                pc (or priorityCache
+                       (let [c (hop/hopmap 32)]
+                         (set! priorityCache c)
+                         c))
+                c1 (if (nil? ns-s)
+                     (do
+                       (if fast-bos
+                         (buf/fastWriteByte fast-bos codes/NULL)
+                         (rawOut/write-byte! raw-out codes/NULL))
+                       codes/NULL)
+                     (let [lns lastNs]
+                       (if (and lns (or (identical? ns-s lns) (.equals ^String lns ns-s)))
+                         (let [lc lastNsCode]
+                           (if fast-bos
+                             (buf/fastWriteByte fast-bos lc)
+                             (rawOut/write-byte! raw-out lc))
+                           lc)
+                         (if (zero? (.length ^String ns-s))
+                           (do (defaultWriteString this ns-s) -1)
+                           (let [idx (hop/old-index! pc ns-s)]
+                             (if (== idx -1)
+                               (do
+                                 (if fast-bos
+                                   (do (buf/fastWriteByte fast-bos codes/PUT_PRIORITY_CACHE)
+                                       (when-not (buf/fastWriteString fast-bos ns-s)
+                                         (defaultWriteString this ns-s)))
+                                   (do (rawOut/write-byte! raw-out codes/PUT_PRIORITY_CACHE)
+                                       (defaultWriteString this ns-s)))
+                                 (let [assigned (dec (.-count ^fress.impl.hopmap.InterleavedIndexHopMap pc))]
+                                   (if (< assigned ranges/PRIORITY_CACHE_PACKED_END)
+                                     (let [code (+ codes/PRIORITY_CACHE_PACKED_START assigned)]
+                                       (set! lastNs ns-s)
+                                       (set! lastNsCode code)
+                                       code)
+                                     -1)))
+                               (if (< idx ranges/PRIORITY_CACHE_PACKED_END)
+                                 (let [code (+ codes/PRIORITY_CACHE_PACKED_START idx)]
+                                   (if fast-bos
+                                     (buf/fastWriteByte fast-bos code)
+                                     (rawOut/write-byte! raw-out code))
+                                   (set! lastNs ns-s)
+                                   (set! lastNsCode code)
+                                   code)
+                                 (do
+                                   (if fast-bos
+                                     (buf/fastWriteByte fast-bos codes/GET_PRIORITY_CACHE)
+                                     (rawOut/write-byte! raw-out codes/GET_PRIORITY_CACHE))
+                                   (internalWriteInt this idx)
+                                   -1))))))))
+                nm-s (name kw)
+                c2 (if (zero? (.length ^String nm-s))
+                     (do (defaultWriteString this nm-s) -1)
+                     (let [idx (hop/old-index! pc nm-s)]
+                       (if (== idx -1)
+                         (do
+                           (if fast-bos
+                             (do (buf/fastWriteByte fast-bos codes/PUT_PRIORITY_CACHE)
+                                 (when-not (buf/fastWriteString fast-bos nm-s)
+                                   (defaultWriteString this nm-s)))
+                             (do (rawOut/write-byte! raw-out codes/PUT_PRIORITY_CACHE)
+                                 (defaultWriteString this nm-s)))
+                           -1)
+                         (if (< idx ranges/PRIORITY_CACHE_PACKED_END)
+                           (let [code (+ codes/PRIORITY_CACHE_PACKED_START idx)]
+                             (if fast-bos
+                               (buf/fastWriteByte fast-bos code)
+                               (rawOut/write-byte! raw-out code))
+                             code)
+                           (do
+                             (if fast-bos
+                               (buf/fastWriteByte fast-bos codes/GET_PRIORITY_CACHE)
+                               (rawOut/write-byte! raw-out codes/GET_PRIORITY_CACHE))
+                             (internalWriteInt this idx)
+                             -1)))))]
+            (when (and (>= c2 0) (>= c1 0))
+              (let [^KwWriteCache target (or kc
+                                             (let [nkc (KwWriteCache. (object-array 64) (int-array 128))]
+                                               (set! kwCache nkc)
+                                               nkc))
+                    slot (bit-and (hash kw) 63)
+                    off (* slot 2)]
+                (aset ^objects (.-kws target) slot kw)
+                (aset ^ints (.-codes target) off c1)
+                (aset ^ints (.-codes target) (inc off) c2))))))))
+
   IFressianWriter
   (writeCode [this code] (write-byte! this code))
 
@@ -169,7 +287,10 @@
     (when (and priorityCache (not (hop/isEmpty priorityCache)))
       (hop/_clear priorityCache))
     (when (and structCache (not (hop/isEmpty structCache)))
-      (hop/_clear structCache)))
+      (hop/_clear structCache))
+    (set! lastNs nil)
+    (set! lastNsCode -1)
+    (set! kwCache nil))
 
   (resetCaches [this]
     (write-byte! this codes/RESET_CACHES)
@@ -429,7 +550,7 @@
   [^FressianWriter wtr o]
   (if (.-fast-defaults? wtr)
     (cond
-      (keyword? o) (write-named-code! wtr codes/KEY o)
+      (keyword? o) (writeKeyword- wtr o)
       (string? o) (defaultWriteString wtr o)
       (int? o) (internalWriteInt wtr o)
       (double? o) (write-double! wtr o)
@@ -448,7 +569,7 @@
       :else (write-via-lookup! wtr nil o false))
     (if (.-fast-concrete? wtr)
       (cond
-        (keyword? o) (write-named-code! wtr codes/KEY o)
+        (keyword? o) (writeKeyword- wtr o)
         (string? o) (defaultWriteString wtr o)
         (int? o) (internalWriteInt wtr o)
         (double? o) (write-double! wtr o)
@@ -934,13 +1055,13 @@
         fast-defs? (boolean (:fast-defaults? bundle))
         fast-conc? (boolean (:fast-concrete? bundle))]
     (if (and (not checksum?) (instance? fress.impl.buffer.BytesOutputStream out))
-      (FressianWriter. (rawOut/->RawOutput out nil true) out fast-defs? fast-conc? nil nil lookup-fn)
+      (FressianWriter. (rawOut/->RawOutput out nil true) out fast-defs? fast-conc? nil nil nil -1 nil lookup-fn)
       (let [raw-out (rawOut/raw-output* out (or offset 0) checksum?)
             fast-bos (when (and (not checksum?)
                                 (instance? fress.impl.raw_output.RawOutput raw-out)
                                 (.-bos? ^fress.impl.raw_output.RawOutput raw-out))
                        (.-out ^fress.impl.raw_output.RawOutput raw-out))]
-        (FressianWriter. raw-out fast-bos fast-defs? fast-conc? nil nil lookup-fn)))))
+        (FressianWriter. raw-out fast-bos fast-defs? fast-conc? nil nil nil -1 nil lookup-fn)))))
 
 (defn writer
   "Create a writer that combines userHandlers with the normal type handlers
