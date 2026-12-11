@@ -17,11 +17,12 @@
   in-process (structure, byte-exact golden vectors, error cases); that
   script covers what can't (does jolt's OWN encoding actually mean the same
   thing to independently-written JVM code)."
-  (:require [clojure.test :refer [deftest testing is run-tests]]
+  (:require [clojure.test :refer [deftest testing is]]
             [fress.api :as api]
             [fress.writer :as w]
             [fress.reader :as r]
             [fress.impl.buffer :as buf]
+            [fress.impl.hopmap :as hop]
             [fress.impl.bigdec :as bd]))
 
 (defn- write-bytes [v]
@@ -401,11 +402,169 @@
   (testing "multiple namespaces sharing the same keyword name"
     (let [v [:a/id :b/id :id :a/id :b/id :id :c/id :a/name :b/name :name]]
       (is (= v (api/read (api/write v))))))
-  (testing "reset-caches clears reader keyword cache"
+  (testing "keyword cache beyond 32 packed priority slots and repeated batches"
+    (let [kws (vec (concat (for [i (range 45)] (keyword (str "ns" (mod i 5)) (str "k" i)))
+                           (for [i (range 45)] (keyword (str "ns" (mod i 5)) (str "k" i)))
+                           [(keyword "") (keyword "") :a/x :a/y :a/x :a/y]))]
+      (is (= kws (api/read (api/write kws))))))
+  (testing "reset-caches clears writer and reader keyword caches"
     (let [out (api/byte-stream)
           wtr (api/create-writer out)]
-      (api/write-object wtr [:x/k :k])
+      (api/write-object wtr [:x/k :x/k :k :k])
       (api/reset-caches wtr)
-      (api/write-object wtr [:y/k :z/k :k])
+      (api/write-object wtr [:y/k :z/k :k :y/k])
       (let [rdr (api/create-reader @out)]
-        (is (= [[:x/k :k] [:y/k :z/k :k]] (api/read-batch rdr)))))))
+        (is (= [[:x/k :x/k :k :k] [:y/k :z/k :k :y/k]] (api/read-batch rdr)))))))
+
+(deftest short-ascii-and-string-boundaries-test
+  (testing "packed and multi-byte string length boundaries"
+    (doseq [n [0 1 7 8 9 24 25 32 33 63 64 255 256 4095 4096 65535 65536]]
+      (let [s (apply str (repeat n "a"))
+            bs (api/write s)]
+        (is (= s (api/read bs)) (str "ascii len " n))
+        (when (< n 8)
+          (is (= (+ 1 n) (alength bs)))
+          (is (= (- (+ 0xDA n) 256) (aget bs 0))))
+        (when (<= 8 n 63)
+          (is (= (+ 2 n) (alength bs)))
+          (is (= -29 (aget bs 0)))
+          (is (= n (aget bs 1)))))))
+  (testing "non-ASCII and control chars near short-string boundaries"
+    (doseq [s ["é" "abcdefé" "abcdefgé"
+               (str (apply str (repeat 23 "a")) "é")
+               (str (apply str (repeat 31 "a")) "é")
+               "a\u0000b\u007fc" "🎉hello🎉"]]
+      (is (= s (api/read (api/write s))) (pr-str s)))))
+
+(deftest typed-array-edges-test
+  (testing "empty arrays"
+    (is (zero? (alength (api/read (api/write (int-array 0))))))
+    (is (zero? (alength (api/read (api/write (long-array 0))))))
+    (is (zero? (alength (api/read (api/write (float-array 0))))))
+    (is (zero? (alength (api/read (api/write (double-array 0))))))
+    (is (zero? (alength (api/read (api/write (boolean-array 0))))))
+    (is (zero? (alength (api/read (api/write (object-array 0)))))))
+  (testing "double-array specials, zeros, ones, and golden bytes"
+    (let [da (double-array [0.0 1.0 -0.0 1.5 -123.456
+                            Double/MAX_VALUE Double/MIN_VALUE
+                            Double/POSITIVE_INFINITY Double/NEGATIVE_INFINITY Double/NaN])
+          bs (api/write da)
+          got (api/read bs)]
+      ;; 0xB1 DOUBLE_ARRAY (-79), len 10, DOUBLE_0 (-5), DOUBLE_1 (-4), DOUBLE_0 (-5), DOUBLE (-6)...
+      (is (= -79 (aget bs 0)))
+      (is (= 10 (aget bs 1)))
+      (is (= -5 (aget bs 2)))
+      (is (= -4 (aget bs 3)))
+      (is (= -5 (aget bs 4)))
+      (is (= -6 (aget bs 5)))
+      (is (= (alength da) (alength got)))
+      (dotimes [i (alength da)]
+        (let [a (aget da i)
+              b (aget got i)]
+          (cond
+            (Double/isNaN a) (is (Double/isNaN b))
+            (== a 0.0) (is (== 0.0 b))
+            :else (is (= (Double/doubleToRawLongBits a)
+                         (Double/doubleToRawLongBits b))))))))
+  (testing "object-array and int-array boundary values"
+    (let [ia (int-array [-2147483648 -4096 -64 -1 0 1 63 64 4095 4096 2147483647])
+          oa (object-array [nil true false 42 "hi" :a/b {:k 1}])]
+      (is (arr-eq? ia (api/read (api/write ia))))
+      (is (= (vec oa) (vec (api/read (api/write oa))))))))
+
+(deftype SameHashKey [id]
+  Object
+  (hashCode [_] 12345)
+  (equals [_ other] (and (instance? SameHashKey other) (= id (.-id ^SameHashKey other)))))
+
+(deftest hopmap-growth-and-collisions-test
+  (testing "growth from small capacity via old-index! and clear"
+    (let [hm (hop/hopmap 2)]
+      (is (hop/isEmpty hm))
+      (dotimes [i 500]
+        (is (= -1 (hop/old-index! hm (str "key-" i)))))
+      (is (not (hop/isEmpty hm)))
+      (dotimes [i 500]
+        (is (= i (hop/old-index! hm (str "key-" i))))
+        (is (= i (get hm (str "key-" i)))))
+      (is (= :missing (get hm "absent" :missing)))
+      (hop/clear hm)
+      (is (hop/isEmpty hm))
+      (dotimes [i 64]
+        (is (= -1 (hop/old-index! hm (str "fresh-" i)))))
+      (dotimes [i 64]
+        (is (= i (hop/old-index! hm (str "fresh-" i)))))))
+  (testing "deliberate hash collisions across resize"
+    (let [hm (hop/hopmap 4)
+          ks (mapv #(SameHashKey. %) (range 40))]
+      (doseq [k ks]
+        (is (= -1 (hop/old-index! hm k))))
+      (doseq [[i k] (map-indexed vector ks)]
+        (is (= i (hop/old-index! hm k)))
+        (is (= i (hop/old-index! hm (SameHashKey. i))))
+        (is (= i (get hm (SameHashKey. i))))))))
+
+(deftest two-option-api-fast-paths-test
+  (let [wh {java.net.URI {"custom/uri" (fn [wtr u]
+                                         (api/write-tag wtr "custom/uri" 1)
+                                         (api/write-object wtr (str u)))}}
+        rh {"custom/uri" (fn [rdr _ _] (java.net.URI. (api/read-object rdr)))}
+        payload {:u (java.net.URI. "urn:test:two-opt") :v [1 2.5 :a/b "hello"]}
+        bs-default (api/write payload :handlers wh)
+        bs-no-cs-1 (api/write payload :handlers wh :checksum? false)
+        bs-no-cs-2 (api/write payload :checksum? false :handlers wh)
+        bs-foot-1 (api/write payload :handlers wh :footer? true)
+        bs-foot-2 (api/write payload :footer? true :handlers wh)]
+    (is (arr-eq? bs-default bs-no-cs-1))
+    (is (arr-eq? bs-default bs-no-cs-2))
+    (is (arr-eq? bs-foot-1 bs-foot-2))
+    (is (> (alength bs-foot-1) (alength bs-default)))
+    (is (= payload (api/read bs-no-cs-1 :handlers rh :checksum? false)))
+    (is (= payload (api/read bs-no-cs-1 :checksum? false :handlers rh)))
+    (is (= payload (api/read bs-foot-1 :handlers rh :checksum? true)))
+    (is (= payload (api/read bs-foot-1 :checksum? true :handlers rh)))
+    (let [prefixed (byte-array (+ 4 (alength bs-default)))]
+      (System/arraycopy bs-default 0 prefixed 4 (alength bs-default))
+      (is (= payload (api/read prefixed :handlers rh :offset 4)))
+      (is (= payload (api/read prefixed :offset 4 :handlers rh))))
+    (let [baz (Baz. 7 8)
+          r->n {(class baz) "baz"}
+          n->c {"baz" map->Baz}
+          bs-rec (api/write baz :record->name r->n)]
+      (is (= baz (api/read bs-rec :handlers rh :name->map-ctor n->c)))
+      (is (= baz (api/read bs-rec :name->map-ctor n->c :handlers rh))))
+    (testing "duplicate option keys in 2-option call do not throw"
+      (is (arr-eq? bs-default (api/write payload :handlers {} :handlers wh))))))
+
+(deftest handler-cache-identity-and-supertype-test
+  (testing "distinct handler maps with same keys never share cached decisions"
+    (let [wh1 {java.net.URI {"u1" (fn [wtr u]
+                                    (api/write-tag wtr "u1" 1)
+                                    (api/write-object wtr (str u)))}}
+          wh2 {java.net.URI {"u2" (fn [wtr u]
+                                    (api/write-tag wtr "u2" 1)
+                                    (api/write-object wtr (str u)))}}
+          u (java.net.URI. "urn:test:id")]
+      (is (= "u1" (:tag (api/read (api/write u :handlers wh1)))))
+      (is (= "u2" (:tag (api/read (api/write u :handlers wh2)))))
+      (is (= "u1" (:tag (api/read (api/write u :handlers wh1)))))))
+  (testing "IPersistentMap, java.util.Map, and Object handlers resolve via lookup"
+    (let [imap-wh {clojure.lang.IPersistentMap
+                   {"imap" (fn [wtr m]
+                             (api/write-tag wtr "imap" 1)
+                             (api/write-object wtr (count m)))}}
+          map-wh {java.util.Map
+                  {"jmap" (fn [wtr m]
+                            (api/write-tag wtr "jmap" 1)
+                            (api/write-object wtr (.size ^java.util.Map m)))}}
+          obj-wh {Object
+                  {"any" (fn [wtr o]
+                           (api/write-tag wtr "any" 1)
+                           (w/writeString wtr (str (class o))))}}
+          hm (doto (java.util.HashMap.) (.put "a" 1))]
+      (is (= "imap" (:tag (api/read (api/write {:a 1} :handlers imap-wh)))))
+      (is (= "imap" (:tag (api/read (api/write (sorted-map :a 1) :handlers imap-wh)))))
+      (is (= "jmap" (:tag (api/read (api/write hm :handlers map-wh)))))
+      (is (= {:a 1} (api/read (api/write {:a 1} :handlers map-wh))))
+      (is (= "any" (:tag (api/read (api/write (Object.) :handlers obj-wh)))))
+      (is (= {:a 1} (api/read (api/write {:a 1} :handlers obj-wh)))))))
