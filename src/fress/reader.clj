@@ -214,22 +214,22 @@
     code
 
     (<= 0x40 code 0x5F)
-    (bit-or (bit-shift-left (- code codes/INT_PACKED_2_ZERO) 8) (read-byte! rdr))
+    (+ (* (- code codes/INT_PACKED_2_ZERO) 256) (read-byte! rdr))
 
     (<= 0x60 code 0x6F)
-    (bit-or (bit-shift-left (- code codes/INT_PACKED_3_ZERO) 16) (read-int16! rdr))
+    (+ (* (- code codes/INT_PACKED_3_ZERO) 65536) (read-int16! rdr))
 
     (<= 0x70 code 0x73)
-    (bit-or (bit-shift-left (- code codes/INT_PACKED_4_ZERO) 24) (read-int24! rdr))
+    (+ (* (- code codes/INT_PACKED_4_ZERO) 16777216) (read-int24! rdr))
 
     (<= 0x74 code 0x77)
-    (bit-or (bit-shift-left (- code codes/INT_PACKED_5_ZERO) 32) (read-int32! rdr))
+    (+ (* (- code codes/INT_PACKED_5_ZERO) 4294967296) (read-int32! rdr))
 
     (<= 0x78 code 0x7B)
-    (bit-or (bit-shift-left (- code codes/INT_PACKED_6_ZERO) 40) (read-int40! rdr))
+    (+ (* (- code codes/INT_PACKED_6_ZERO) 1099511627776) (read-int40! rdr))
 
     (<= 0x7C code 0x7F)
-    (bit-or (bit-shift-left (- code codes/INT_PACKED_7_ZERO) 48) (read-int48! rdr))
+    (+ (* (- code codes/INT_PACKED_7_ZERO) 281474976710656) (read-int48! rdr))
 
     (== code 0xFF) -1
 

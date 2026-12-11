@@ -136,9 +136,7 @@
           ^fress.impl.buffer.BytesOutputStream bos (.-out r)
           checksum (.-checksum r)
           pos (.-bytesWritten bos)]
-      (buf/bos-write-2! bos
-                        (bit-and (bit-shift-right i 8) 0xFF)
-                        (bit-and i 0xFF))
+      (buf/bos-write-i16! bos i)
       (when checksum (adler/update-bytes! checksum (.-arr bos) pos 2)))
     (write-msb-bytes-proto! raw i 2)))
 
@@ -149,10 +147,7 @@
           ^fress.impl.buffer.BytesOutputStream bos (.-out r)
           checksum (.-checksum r)
           pos (.-bytesWritten bos)]
-      (buf/bos-write-3! bos
-                        (bit-and (bit-shift-right i 16) 0xFF)
-                        (bit-and (bit-shift-right i 8) 0xFF)
-                        (bit-and i 0xFF))
+      (buf/bos-write-i24! bos i)
       (when checksum (adler/update-bytes! checksum (.-arr bos) pos 3)))
     (write-msb-bytes-proto! raw i 3)))
 
@@ -163,11 +158,7 @@
           ^fress.impl.buffer.BytesOutputStream bos (.-out r)
           checksum (.-checksum r)
           pos (.-bytesWritten bos)]
-      (buf/bos-write-4! bos
-                        (bit-and (bit-shift-right i 24) 0xFF)
-                        (bit-and (bit-shift-right i 16) 0xFF)
-                        (bit-and (bit-shift-right i 8) 0xFF)
-                        (bit-and i 0xFF))
+      (buf/bos-write-i32! bos i)
       (when checksum (adler/update-bytes! checksum (.-arr bos) pos 4)))
     (write-msb-bytes-proto! raw i 4)))
 
@@ -178,12 +169,7 @@
           ^fress.impl.buffer.BytesOutputStream bos (.-out r)
           checksum (.-checksum r)
           pos (.-bytesWritten bos)]
-      (buf/bos-write-5! bos
-                        (bit-and (bit-shift-right i 32) 0xFF)
-                        (bit-and (bit-shift-right i 24) 0xFF)
-                        (bit-and (bit-shift-right i 16) 0xFF)
-                        (bit-and (bit-shift-right i 8) 0xFF)
-                        (bit-and i 0xFF))
+      (buf/bos-write-i40! bos i)
       (when checksum (adler/update-bytes! checksum (.-arr bos) pos 5)))
     (write-msb-bytes-proto! raw i 5)))
 
@@ -194,13 +180,7 @@
           ^fress.impl.buffer.BytesOutputStream bos (.-out r)
           checksum (.-checksum r)
           pos (.-bytesWritten bos)]
-      (buf/bos-write-6! bos
-                        (bit-and (bit-shift-right i 40) 0xFF)
-                        (bit-and (bit-shift-right i 32) 0xFF)
-                        (bit-and (bit-shift-right i 24) 0xFF)
-                        (bit-and (bit-shift-right i 16) 0xFF)
-                        (bit-and (bit-shift-right i 8) 0xFF)
-                        (bit-and i 0xFF))
+      (buf/bos-write-i48! bos i)
       (when checksum (adler/update-bytes! checksum (.-arr bos) pos 6)))
     (write-msb-bytes-proto! raw i 6)))
 
@@ -211,15 +191,7 @@
           ^fress.impl.buffer.BytesOutputStream bos (.-out r)
           checksum (.-checksum r)
           pos (.-bytesWritten bos)]
-      (buf/bos-write-8! bos
-                        (bit-and (bit-shift-right i 56) 0xFF)
-                        (bit-and (bit-shift-right i 48) 0xFF)
-                        (bit-and (bit-shift-right i 40) 0xFF)
-                        (bit-and (bit-shift-right i 32) 0xFF)
-                        (bit-and (bit-shift-right i 24) 0xFF)
-                        (bit-and (bit-shift-right i 16) 0xFF)
-                        (bit-and (bit-shift-right i 8) 0xFF)
-                        (bit-and i 0xFF))
+      (buf/bos-write-i64! bos i)
       (when checksum (adler/update-bytes! checksum (.-arr bos) pos 8)))
     (write-msb-bytes-proto! raw i 8)))
 

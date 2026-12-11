@@ -104,71 +104,25 @@
     (buf/bos-write-bytes! bos bs off len)
     (rawOut/write-bytes! (.-raw-out wtr) bs off len)))
 
-(defn- write-int16! [wtr i]
-  (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-2! bos
-                      (bit-and (bit-shift-right i 8) 0xFF)
-                      (bit-and i 0xFF))
-    (rawOut/write-int16! (.-raw-out wtr) i)))
-
-(defn- write-int24! [wtr i]
-  (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-3! bos
-                      (bit-and (bit-shift-right i 16) 0xFF)
-                      (bit-and (bit-shift-right i 8) 0xFF)
-                      (bit-and i 0xFF))
-    (rawOut/write-int24! (.-raw-out wtr) i)))
-
-(defn- write-int32! [wtr i]
-  (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-4! bos
-                      (bit-and (bit-shift-right i 24) 0xFF)
-                      (bit-and (bit-shift-right i 16) 0xFF)
-                      (bit-and (bit-shift-right i 8) 0xFF)
-                      (bit-and i 0xFF))
-    (rawOut/write-int32! (.-raw-out wtr) i)))
-
-(defn- write-int40! [wtr i]
-  (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-5! bos
-                      (bit-and (bit-shift-right i 32) 0xFF)
-                      (bit-and (bit-shift-right i 24) 0xFF)
-                      (bit-and (bit-shift-right i 16) 0xFF)
-                      (bit-and (bit-shift-right i 8) 0xFF)
-                      (bit-and i 0xFF))
-    (rawOut/write-int40! (.-raw-out wtr) i)))
-
 (defn- write-int48! [wtr i]
   (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-6! bos
-                      (bit-and (bit-shift-right i 40) 0xFF)
-                      (bit-and (bit-shift-right i 32) 0xFF)
-                      (bit-and (bit-shift-right i 24) 0xFF)
-                      (bit-and (bit-shift-right i 16) 0xFF)
-                      (bit-and (bit-shift-right i 8) 0xFF)
-                      (bit-and i 0xFF))
+    (buf/bos-write-i48! bos i)
     (rawOut/write-int48! (.-raw-out wtr) i)))
 
 (defn- write-int64! [wtr i]
   (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-8! bos
-                      (bit-and (bit-shift-right i 56) 0xFF)
-                      (bit-and (bit-shift-right i 48) 0xFF)
-                      (bit-and (bit-shift-right i 40) 0xFF)
-                      (bit-and (bit-shift-right i 32) 0xFF)
-                      (bit-and (bit-shift-right i 24) 0xFF)
-                      (bit-and (bit-shift-right i 16) 0xFF)
-                      (bit-and (bit-shift-right i 8) 0xFF)
-                      (bit-and i 0xFF))
+    (buf/bos-write-i64! bos i)
     (rawOut/write-int64! (.-raw-out wtr) i)))
 
 (defn- write-double! [wtr d]
   (cond
     (== d 0.0) (write-byte! wtr codes/DOUBLE_0)
     (== d 1.0) (write-byte! wtr codes/DOUBLE_1)
-    :else (do
-            (write-byte! wtr codes/DOUBLE)
-            (write-int64! wtr (Double/doubleToRawLongBits (double d))))))
+    :else (if-let [bos (.-fast-bos wtr)]
+            (buf/bos-write-tag-i64! bos codes/DOUBLE (Double/doubleToRawLongBits (double d)))
+            (let [raw (.-raw-out wtr)]
+              (rawOut/write-byte! raw codes/DOUBLE)
+              (rawOut/write-int64! raw (Double/doubleToRawLongBits (double d)))))))
 
 (defn- priority-cache! [wtr]
   (or (.-priorityCache wtr)
@@ -188,67 +142,65 @@
     (write-byte! wtr n)
 
     (and (>= n -4095) (<= n 4095))
-    (if-let [bos (.-fast-bos wtr)]
-      (buf/bos-write-2! bos (+ codes/INT_PACKED_2_ZERO (bit-shift-right n 8)) (bit-and n 0xFF))
-      (let [raw (.-raw-out wtr)]
-        (rawOut/write-byte! raw (+ codes/INT_PACKED_2_ZERO (bit-shift-right n 8)))
-        (rawOut/write-byte! raw n)))
+    (let [lo (bit-and n 0xFF)
+          tag (+ codes/INT_PACKED_2_ZERO (quot (- n lo) 256))]
+      (if-let [bos (.-fast-bos wtr)]
+        (buf/bos-write-2! bos tag lo)
+        (let [raw (.-raw-out wtr)]
+          (rawOut/write-byte! raw tag)
+          (rawOut/write-byte! raw lo))))
 
     (and (>= n -524287) (<= n 524287))
-    (if-let [bos (.-fast-bos wtr)]
-      (buf/bos-write-3! bos
-                        (+ codes/INT_PACKED_3_ZERO (bit-shift-right n 16))
-                        (bit-and (bit-shift-right n 8) 0xFF)
-                        (bit-and n 0xFF))
-      (let [raw (.-raw-out wtr)]
-        (rawOut/write-byte! raw (+ codes/INT_PACKED_3_ZERO (bit-shift-right n 16)))
-        (rawOut/write-int16! raw n)))
+    (let [lo (bit-and n 0xFFFF)
+          tag (+ codes/INT_PACKED_3_ZERO (quot (- n lo) 65536))]
+      (if-let [bos (.-fast-bos wtr)]
+        (buf/bos-write-tag-i16! bos tag lo)
+        (let [raw (.-raw-out wtr)]
+          (rawOut/write-byte! raw tag)
+          (rawOut/write-int16! raw lo))))
 
     (and (>= n -33554431) (<= n 33554431))
-    (if-let [bos (.-fast-bos wtr)]
-      (buf/bos-write-4! bos
-                        (+ codes/INT_PACKED_4_ZERO (bit-shift-right n 24))
-                        (bit-and (bit-shift-right n 16) 0xFF)
-                        (bit-and (bit-shift-right n 8) 0xFF)
-                        (bit-and n 0xFF))
-      (let [raw (.-raw-out wtr)]
-        (rawOut/write-byte! raw (+ codes/INT_PACKED_4_ZERO (bit-shift-right n 24)))
-        (rawOut/write-int24! raw n)))
+    (let [lo (bit-and n 0xFFFFFF)
+          tag (+ codes/INT_PACKED_4_ZERO (quot (- n lo) 16777216))]
+      (if-let [bos (.-fast-bos wtr)]
+        (buf/bos-write-tag-i24! bos tag lo)
+        (let [raw (.-raw-out wtr)]
+          (rawOut/write-byte! raw tag)
+          (rawOut/write-int24! raw lo))))
 
     (and (>= n -8589934591) (<= n 8589934591))
-    (if-let [bos (.-fast-bos wtr)]
-      (buf/bos-write-5! bos
-                        (+ codes/INT_PACKED_5_ZERO (bit-shift-right n 32))
-                        (bit-and (bit-shift-right n 24) 0xFF)
-                        (bit-and (bit-shift-right n 16) 0xFF)
-                        (bit-and (bit-shift-right n 8) 0xFF)
-                        (bit-and n 0xFF))
-      (let [raw (.-raw-out wtr)]
-        (rawOut/write-byte! raw (+ codes/INT_PACKED_5_ZERO (bit-shift-right n 32)))
-        (rawOut/write-int32! raw n)))
+    (let [lo (bit-and n 0xFFFFFFFF)
+          tag (+ codes/INT_PACKED_5_ZERO (quot (- n lo) 4294967296))]
+      (if-let [bos (.-fast-bos wtr)]
+        (buf/bos-write-tag-i32! bos tag lo)
+        (let [raw (.-raw-out wtr)]
+          (rawOut/write-byte! raw tag)
+          (rawOut/write-int32! raw lo))))
 
     (and (>= n -2199023255551) (<= n 2199023255551))
-    (if-let [bos (.-fast-bos wtr)]
-      (buf/bos-write-6! bos
-                        (+ codes/INT_PACKED_6_ZERO (bit-shift-right n 40))
-                        (bit-and (bit-shift-right n 32) 0xFF)
-                        (bit-and (bit-shift-right n 24) 0xFF)
-                        (bit-and (bit-shift-right n 16) 0xFF)
-                        (bit-and (bit-shift-right n 8) 0xFF)
-                        (bit-and n 0xFF))
-      (let [raw (.-raw-out wtr)]
-        (rawOut/write-byte! raw (+ codes/INT_PACKED_6_ZERO (bit-shift-right n 40)))
-        (rawOut/write-int40! raw n)))
+    (let [lo (bit-and n 0xFFFFFFFFFF)
+          tag (+ codes/INT_PACKED_6_ZERO (quot (- n lo) 1099511627776))]
+      (if-let [bos (.-fast-bos wtr)]
+        (buf/bos-write-tag-i40! bos tag lo)
+        (let [raw (.-raw-out wtr)]
+          (rawOut/write-byte! raw tag)
+          (rawOut/write-int40! raw lo))))
 
     (and (>= n -562949953421311) (<= n 562949953421311))
-    (do
-      (write-byte! wtr (+ codes/INT_PACKED_7_ZERO (bit-shift-right n 48)))
-      (write-int48! wtr n))
+    (let [lo (bit-and n 0xFFFFFFFFFFFF)
+          tag (+ codes/INT_PACKED_7_ZERO (quot (- n lo) 281474976710656))]
+      (if-let [bos (.-fast-bos wtr)]
+        (buf/bos-write-tag-i48! bos tag lo)
+        (do
+          (write-byte! wtr tag)
+          (write-int48! wtr lo))))
 
     :else
-    (do
-      (write-byte! wtr codes/INT)
-      (write-int64! wtr n))))
+    (if-let [bos (.-fast-bos wtr)]
+      (buf/bos-write-tag-i64! bos codes/INT n)
+      (do
+        (write-byte! wtr codes/INT)
+        (write-int64! wtr n)))))
 
 (defn internalWriteFooter [wrt length]
   (let [raw-out (.-raw-out wrt)]
@@ -264,30 +216,33 @@
   tag byte; a final piece at or over that uses STRING+count; any non-final
   piece uses STRING_CHUNK+count."
   [this s]
-  (let [bytes (byte-array (if (string? s) s (str s)))
-        total (alength bytes)]
-    (if (<= total ranges/BYTE_CHUNK_SIZE)
-      (do
-        (if (< total ranges/STRING_PACKED_LENGTH_END)
-          (write-byte! this (+ codes/STRING_PACKED_LENGTH_START total))
-          (do (write-byte! this codes/STRING) (internalWriteInt this total)))
-        (write-bytes! this bytes 0 total))
-      (loop [off 0]
-        (let [remaining (- total off)
-              chunk-len (min remaining ranges/BYTE_CHUNK_SIZE)
-              final? (== (+ off chunk-len) total)]
-          (cond
-            (and final? (< chunk-len ranges/STRING_PACKED_LENGTH_END))
-            (write-byte! this (+ codes/STRING_PACKED_LENGTH_START chunk-len))
+  (let [st (if (string? s) s (str s))
+        bos (.-fast-bos this)]
+    (when-not (and bos (buf/bos-write-short-ascii! bos st))
+      (let [bytes (byte-array st)
+            total (alength bytes)]
+        (if (<= total ranges/BYTE_CHUNK_SIZE)
+          (do
+            (if (< total ranges/STRING_PACKED_LENGTH_END)
+              (write-byte! this (+ codes/STRING_PACKED_LENGTH_START total))
+              (do (write-byte! this codes/STRING) (internalWriteInt this total)))
+            (write-bytes! this bytes 0 total))
+          (loop [off 0]
+            (let [remaining (- total off)
+                  chunk-len (min remaining ranges/BYTE_CHUNK_SIZE)
+                  final? (== (+ off chunk-len) total)]
+              (cond
+                (and final? (< chunk-len ranges/STRING_PACKED_LENGTH_END))
+                (write-byte! this (+ codes/STRING_PACKED_LENGTH_START chunk-len))
 
-            final?
-            (do (write-byte! this codes/STRING) (internalWriteInt this chunk-len))
+                final?
+                (do (write-byte! this codes/STRING) (internalWriteInt this chunk-len))
 
-            :else
-            (do (write-byte! this codes/STRING_CHUNK) (internalWriteInt this chunk-len)))
-          (write-bytes! this bytes off chunk-len)
-          (when-not final?
-            (recur (+ off chunk-len))))))))
+                :else
+                (do (write-byte! this codes/STRING_CHUNK) (internalWriteInt this chunk-len)))
+              (write-bytes! this bytes off chunk-len)
+              (when-not final?
+                (recur (+ off chunk-len))))))))))
 
 (defn- should-skip-cache? [o]
   (or (nil? o)
@@ -609,13 +564,13 @@
 
 (defn writeUUID [wtr ^java.util.UUID u]
   (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-3! bos codes/_UUID codes/BYTES 16)
-    (do
-      (write-byte! wtr codes/_UUID)
-      (write-byte! wtr codes/BYTES)
-      (write-byte! wtr 16)))
-  (write-int64! wtr (.getMostSignificantBits u))
-  (write-int64! wtr (.getLeastSignificantBits u)))
+    (buf/bos-write-uuid! bos (.getMostSignificantBits u) (.getLeastSignificantBits u))
+    (let [raw (.-raw-out wtr)]
+      (rawOut/write-byte! raw codes/_UUID)
+      (rawOut/write-byte! raw codes/BYTES)
+      (rawOut/write-byte! raw 16)
+      (rawOut/write-int64! raw (.getMostSignificantBits u))
+      (rawOut/write-int64! raw (.getLeastSignificantBits u)))))
 
 (defn writeByteArray [wrt bytes]
   (writeBytes wrt bytes))
