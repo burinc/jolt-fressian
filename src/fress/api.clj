@@ -85,8 +85,8 @@
    (assert (string? s))
    (let [bytes (byte-array s)
          length (alength bytes)]
-     (w/writeTag writer "utf8" 2)
-     (w/writeCount writer length)
+     (w/write-tag! writer "utf8" 2)
+     (w/internalWriteInt writer length)
      (rawOut/write-bytes! (.-raw-out ^fress.writer.FressianWriter writer) bytes 0 length))))
 
 (defn write-tag
@@ -94,7 +94,9 @@
   [writer tag field-count]
   (assert (string? tag))
   (assert (and (number? field-count) (<= 1 field-count)))
-  (w/writeTag writer tag field-count))
+  (if (fressian-writer? writer)
+    (w/write-tag! writer tag field-count)
+    (w/writeTag writer tag field-count)))
 
 (defn write-footer
   "use to seal off a writer with a final byte count & checksum for
@@ -164,16 +166,26 @@
    (if (map? opts)
      (r/read-object! (r/reader* readable (:handlers opts) (:checksum? opts) (:offset opts) (:name->map-ctor opts)))
      (r/read-object! (r/reader readable opts))))
-  ([readable k v & more]
+  ([readable k v]
    (r/read-object!
-     (if more
-       (apply r/reader readable k v more)
-       (case k
-         :handlers (r/reader* readable v false nil nil)
-         :checksum? (r/reader* readable nil v nil nil)
-         :offset (r/reader* readable nil false v nil)
-         :name->map-ctor (r/reader* readable nil false nil v)
-         (r/reader readable k v))))))
+     (case k
+       :handlers (r/reader* readable v false nil nil)
+       :checksum? (r/reader* readable nil v nil nil)
+       :offset (r/reader* readable nil false v nil)
+       :name->map-ctor (r/reader* readable nil false nil v)
+       (r/reader readable k v))))
+  ([readable k1 v1 k2 v2]
+   (r/read-object!
+     (cond
+       (and (identical? k1 :handlers) (identical? k2 :checksum?)) (r/reader* readable v1 v2 nil nil)
+       (and (identical? k1 :checksum?) (identical? k2 :handlers)) (r/reader* readable v2 v1 nil nil)
+       (and (identical? k1 :handlers) (identical? k2 :offset)) (r/reader* readable v1 false v2 nil)
+       (and (identical? k1 :offset) (identical? k2 :handlers)) (r/reader* readable v2 false v1 nil)
+       (and (identical? k1 :handlers) (identical? k2 :name->map-ctor)) (r/reader* readable v1 false nil v2)
+       (and (identical? k1 :name->map-ctor) (identical? k2 :handlers)) (r/reader* readable v2 false nil v1)
+       :else (r/reader readable k1 v1 k2 v2))))
+  ([readable k1 v1 k2 v2 & more]
+   (r/read-object! (apply r/reader readable k1 v1 k2 v2 more))))
 
 (defn read-batch
   "Read a fressian reader fully (until eof), returning a (possibly empty)
@@ -221,33 +233,65 @@
            writer (w/writer bos opts)]
        (w/write-object! writer obj)
        (buf/bos-to-byte-array bos))))
-  ([obj k v & more]
-   (if more
-     (write-with-opts obj (apply hash-map k v more))
-     (let [bos (buf/byte-stream)]
-       (case k
-         :handlers
-         (let [writer (w/writer* bos v nil false 0)]
-           (w/write-object! writer obj)
-           (buf/bos-to-byte-array bos))
+  ([obj k v]
+   (let [bos (buf/byte-stream)]
+     (case k
+       :handlers
+       (let [writer (w/writer* bos v nil false 0)]
+         (w/write-object! writer obj)
+         (buf/bos-to-byte-array bos))
 
-         :footer?
-         (let [footer? (boolean v)
-               writer (w/writer* bos nil nil footer? 0)]
-           (w/write-object! writer obj)
-           (when footer? (w/writeFooter writer))
-           (buf/bos-to-byte-array bos))
+       :footer?
+       (let [footer? (boolean v)
+             writer (w/writer* bos nil nil footer? 0)]
+         (w/write-object! writer obj)
+         (when footer? (w/writeFooter writer))
+         (buf/bos-to-byte-array bos))
 
-         :record->name
-         (let [writer (w/writer* bos nil v false 0)]
-           (w/write-object! writer obj)
-           (buf/bos-to-byte-array bos))
+       :record->name
+       (let [writer (w/writer* bos nil v false 0)]
+         (w/write-object! writer obj)
+         (buf/bos-to-byte-array bos))
 
-         :checksum?
-         (let [writer (w/writer* bos nil nil (boolean v) 0)]
-           (w/write-object! writer obj)
-           (buf/bos-to-byte-array bos))
+       :checksum?
+       (let [writer (w/writer* bos nil nil (boolean v) 0)]
+         (w/write-object! writer obj)
+         (buf/bos-to-byte-array bos))
 
-         (let [writer (w/writer bos k v)]
-           (w/write-object! writer obj)
-           (buf/bos-to-byte-array bos)))))))
+       (let [writer (w/writer bos k v)]
+         (w/write-object! writer obj)
+         (buf/bos-to-byte-array bos)))))
+  ([obj k1 v1 k2 v2]
+   (cond
+     (and (identical? k1 :handlers) (identical? k2 :checksum?))
+     (let [bos (buf/byte-stream)
+           writer (w/writer* bos v1 nil (boolean v2) 0)]
+       (w/write-object! writer obj)
+       (buf/bos-to-byte-array bos))
+
+     (and (identical? k1 :checksum?) (identical? k2 :handlers))
+     (let [bos (buf/byte-stream)
+           writer (w/writer* bos v2 nil (boolean v1) 0)]
+       (w/write-object! writer obj)
+       (buf/bos-to-byte-array bos))
+
+     (and (identical? k1 :handlers) (identical? k2 :footer?))
+     (let [footer? (boolean v2)
+           bos (buf/byte-stream)
+           writer (w/writer* bos v1 nil footer? 0)]
+       (w/write-object! writer obj)
+       (when footer? (w/writeFooter writer))
+       (buf/bos-to-byte-array bos))
+
+     (and (identical? k1 :footer?) (identical? k2 :handlers))
+     (let [footer? (boolean v1)
+           bos (buf/byte-stream)
+           writer (w/writer* bos v2 nil footer? 0)]
+       (w/write-object! writer obj)
+       (when footer? (w/writeFooter writer))
+       (buf/bos-to-byte-array bos))
+
+     :else
+     (write-with-opts obj {k1 v1 k2 v2})))
+  ([obj k1 v1 k2 v2 & more]
+   (write-with-opts obj (apply hash-map k1 v1 k2 v2 more))))

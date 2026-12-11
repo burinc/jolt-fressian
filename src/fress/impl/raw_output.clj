@@ -203,10 +203,17 @@
   [raw d]
   (write-int64! raw (double->bits d)))
 
+(defn raw-output*
+  "Direct non-map constructor for RawOutput."
+  [out offset checksum?]
+  (let [bos? (instance? fress.impl.buffer.BytesOutputStream out)
+        out (if bos? out (buf/writable-buffer out offset))
+        bos? (or bos? (instance? fress.impl.buffer.BytesOutputStream out))
+        checksum (when checksum? (adler/adler32))]
+    (RawOutput. out checksum bos?)))
+
 (defn raw-output
-  ([] (raw-output nil))
-  ([out] (raw-output out {}))
+  ([] (raw-output* nil 0 false))
+  ([out] (raw-output* out 0 false))
   ([out {:keys [offset checksum?]}]
-   (let [out (buf/writable-buffer out offset)
-         checksum (when checksum? (adler/adler32))]
-     (RawOutput. out checksum (instance? fress.impl.buffer.BytesOutputStream out)))))
+   (raw-output* out offset checksum?)))
