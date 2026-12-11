@@ -77,113 +77,260 @@
 
 (def UNDER_CONSTRUCTION (Object.))
 
-(declare internalRead internalReadInt)
+(deftype ObjCache [^:unsynchronized-mutable arr
+                   ^:unsynchronized-mutable ^long len])
 
-(defn- read-byte! [rdr]
+(deftype KwCache [ns-idx kws])
+
+(declare internalRead internalReadInt read-byte! read-int! read-count! read-object!
+         read-float-raw! internalReadDouble handle-struct! read-objects-array!
+         read-and-cache-obj! lookup-cache-obj! struct-cache!
+         read-keyword! read-map! read-set! read-uuid! read-inst! read-symbol!)
+
+(deftype FressianReader [raw-in fast-br handlers-map ^boolean default-core?
+                         ^:unsynchronized-mutable pcache-arr
+                         ^:unsynchronized-mutable ^long pcache-len
+                         ^:unsynchronized-mutable structCache
+                         ^:unsynchronized-mutable kwCache]
+  IFressianReader
+  (readNextCode [this] (read-byte! this))
+  (readInt [this] (read-int! this))
+  (readInt32 [this] (read-count! this))
+  (readCount- [this] (read-count! this))
+  (read- [this code] (internalRead this code))
+  (readObject [this] (read-object! this))
+  (readFloat [this]
+    (let [code (read-byte! this)]
+      (if (== code codes/FLOAT)
+        (read-float-raw! this)
+        (let [o (internalRead this code)]
+          (if (number? o) o (util/expected "float" code (rawIn/bytes-read raw-in) o))))))
+  (readDouble [this] (internalReadDouble this (read-byte! this)))
+  (readBoolean [this]
+    (let [code (read-byte! this)]
+      (cond
+        (== code codes/TRUE) true
+        (== code codes/FALSE) false
+        :else
+        (let [o (internalRead this code)]
+          (if (boolean? o) o (util/expected "boolean" code (rawIn/bytes-read raw-in) o))))))
+
+  (getStructCache- [this] (struct-cache! this))
+  (getPriorityCache- [this] this)
+  (resetCaches [this]
+    (when (pos? pcache-len)
+      (let [^objects a pcache-arr]
+        (dotimes [i pcache-len] (aset a i nil)))
+      (set! (.-pcache-len this) 0))
+    (when structCache
+      (let [^ObjCache sc structCache
+            n (.-len sc)
+            ^objects a (.-arr sc)]
+        (dotimes [i n] (aset a i nil))
+        (set! (.-len sc) 0)))
+    (when kwCache
+      (set! (.-kwCache this) nil)))
+  (getHandler- [_this tag]
+    (let [handler (get handlers-map tag)]
+      (if (nil? handler)
+        (throw (ex-info (str "no read handler for tag: " (pr-str tag)) {}))
+        handler)))
+  (handleStruct- [this tag fields] (handle-struct! this tag fields))
+  (readObjects- [this length] (read-objects-array! this length))
+  (readClosedList [this]
+    (loop [objects (transient [])]
+      (let [code (read-byte! this)]
+        (if (== code codes/END_COLLECTION)
+          (persistent! objects)
+          (recur (conj! objects (internalRead this code)))))))
+  (readOpenList [this]
+    (loop [objects (transient [])]
+      (let [code (try (read-byte! this) (catch Exception _ codes/END_COLLECTION))]
+        (if (== code codes/END_COLLECTION)
+          (persistent! objects)
+          (recur (conj! objects (internalRead this code)))))))
+  (readAndCacheObject- [this cache] (read-and-cache-obj! this cache))
+  (lookupCache [this cache index] (lookup-cache-obj! this cache index))
+  (validateFooter [this]
+    (let [calculated-length (rawIn/bytes-read raw-in)
+          magic-from-stream (rawIn/read-int32! raw-in)]
+      (validateFooter this calculated-length magic-from-stream)))
+  (validateFooter [this calculated-length magic-from-stream]
+    (if-not (== magic-from-stream codes/FOOTER_MAGIC)
+      (throw (ex-info (str "Invalid footer magic, expected " codes/FOOTER_MAGIC " got " magic-from-stream) {}))
+      (let [length-from-stream (rawIn/read-int32! raw-in)]
+        (if-not (== length-from-stream calculated-length)
+          (throw (ex-info (str "Invalid footer length, expected " calculated-length " got " length-from-stream) {}))
+          (do
+            (rawIn/validate-checksum! raw-in)
+            (resetCaches this)))))))
+
+(defn- read-byte! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
     (buf/br-read-u8! br)
     (rawIn/read-byte! (.-raw-in rdr))))
 
-(defn- read-int16! [rdr]
+(defn- read-int16! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
     (buf/br-read-u16! br)
     (rawIn/read-int16! (.-raw-in rdr))))
 
-(defn- read-int24! [rdr]
+(defn- read-int24! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
     (buf/br-read-u24! br)
     (rawIn/read-int24! (.-raw-in rdr))))
 
-(defn- read-int32! [rdr]
+(defn- read-int32! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
     (buf/br-read-u32! br)
     (rawIn/read-int32! (.-raw-in rdr))))
 
-(defn- read-int40! [rdr]
+(defn- read-int40! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
     (buf/br-read-u40! br)
     (rawIn/read-int40! (.-raw-in rdr))))
 
-(defn- read-int48! [rdr]
+(defn- read-int48! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
     (buf/br-read-u48! br)
     (rawIn/read-int48! (.-raw-in rdr))))
 
-(defn- read-int64! [rdr]
+(defn- read-int64! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
     (buf/br-read-i64! br)
     (rawIn/read-int64! (.-raw-in rdr))))
 
-(defn- read-double-raw! [rdr]
+(defn- read-double-raw! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
     (Double/longBitsToDouble (buf/br-read-i64! br))
     (rawIn/read-double! (.-raw-in rdr))))
 
-(defn- read-float-raw! [rdr]
+(defn- read-float-raw! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
     (Float/intBitsToFloat (unchecked-int (buf/br-read-u32! br)))
     (rawIn/read-float! (.-raw-in rdr))))
 
-(defn- read-fully! [rdr length]
+(defn- read-fully! [^FressianReader rdr length]
   (if-let [br (.-fast-br rdr)]
     (buf/br-read-bytes! br length)
     (rawIn/read-fully! (.-raw-in rdr) length)))
 
-(defn- read-utf8! [rdr length]
+(defn- read-utf8! [^FressianReader rdr length]
   (if-let [br (.-fast-br rdr)]
     (buf/br-read-utf8! br length)
     (rawIn/read-utf8! (.-raw-in rdr) length)))
 
 (defn read-object!
   "Direct non-protocol readObject for FressianReader."
-  [rdr]
+  [^FressianReader rdr]
   (internalRead rdr (read-byte! rdr)))
 
-(defn- read-int! [rdr]
+(defn- read-int! [^FressianReader rdr]
   (internalReadInt rdr (read-byte! rdr)))
 
-(defn- read-count! [rdr]
-  (let [i (internalReadInt rdr (read-byte! rdr))]
-    (when (or (< i util/i32_MIN_VALUE) (< util/i32_MAX_VALUE i))
-      (throw (ex-info (str "value " i " out of range for i32") {})))
-    i))
+(defn- read-count! [^FressianReader rdr]
+  (let [code (read-byte! rdr)]
+    (if (<= code 0x3F)
+      code
+      (let [i (internalReadInt rdr code)]
+        (when (or (< i -2147483648) (> i 2147483647))
+          (throw (ex-info (str "value " i " out of range for i32") {})))
+        i))))
 
-(defn- priority-cache! ^java.util.ArrayList [rdr]
-  (or (.-priorityCache rdr)
-      (let [c (java.util.ArrayList.)]
-        (set! (.-priorityCache rdr) c)
-        c)))
-
-(defn- struct-cache! ^java.util.ArrayList [rdr]
+(defn- struct-cache! ^ObjCache [^FressianReader rdr]
   (or (.-structCache rdr)
-      (let [c (java.util.ArrayList.)]
+      (let [c (ObjCache. (object-array 8) 0)]
         (set! (.-structCache rdr) c)
         c)))
 
-(defn- read-and-cache! [rdr ^java.util.ArrayList cache]
-  (let [index (.size cache)
-        _ (.add cache UNDER_CONSTRUCTION)
-        o (read-object! rdr)]
-    (.set cache index o)
-    o))
+(defn- obj-cache-add! [^ObjCache cache v]
+  (let [n (.-len cache)
+        ^objects arr (.-arr cache)
+        ^objects arr (if (== n (alength arr))
+                       (let [bigger (object-array (* 2 n))]
+                         (System/arraycopy arr 0 bigger 0 n)
+                         (set! (.-arr cache) bigger)
+                         bigger)
+                       arr)]
+    (aset arr n v)
+    (set! (.-len cache) (inc n))
+    n))
 
-(defn- lookup-cache! [^java.util.ArrayList cache index]
-  (if (< index (.size cache))
-    (let [o (.get cache index)]
+(defn- obj-cache-get! [^ObjCache cache index]
+  (if (< index (.-len cache))
+    (let [^objects arr (.-arr cache)
+          o (aget arr index)]
       (if (identical? o UNDER_CONSTRUCTION)
         (throw (ex-info "Unable to resolve circular reference in cache" {}))
         o))
     (throw (ex-info (str "Requested object beyond end of cache at " index) {}))))
 
-(defn- read-objects-array! [rdr length]
-  (let [objects (object-array length)]
+(defn- pcache-reserve! ^long [^FressianReader rdr]
+  (let [n (.-pcache-len rdr)
+        ^objects arr (or (.-pcache-arr rdr)
+                         (let [a (object-array 32)]
+                           (set! (.-pcache-arr rdr) a)
+                           a))
+        ^objects arr (if (== n (alength arr))
+                       (let [bigger (object-array (* 2 n))]
+                         (System/arraycopy arr 0 bigger 0 n)
+                         (set! (.-pcache-arr rdr) bigger)
+                         bigger)
+                       arr)]
+    (aset arr n UNDER_CONSTRUCTION)
+    (set! (.-pcache-len rdr) (inc n))
+    n))
+
+(defn- pcache-get! [^FressianReader rdr index]
+  (if (< index (.-pcache-len rdr))
+    (let [^objects arr (.-pcache-arr rdr)
+          o (aget arr index)]
+      (if (identical? o UNDER_CONSTRUCTION)
+        (throw (ex-info "Unable to resolve circular reference in cache" {}))
+        o))
+    (throw (ex-info (str "Requested object beyond end of cache at " index) {}))))
+
+(defn- read-and-cache-priority! [^FressianReader rdr]
+  (let [idx (pcache-reserve! rdr)
+        code (read-byte! rdr)
+        o (cond
+            (and (>= code codes/STRING_PACKED_LENGTH_START)
+                 (< code codes/STRING_PACKED_LENGTH_END))
+            (read-utf8! rdr (- code codes/STRING_PACKED_LENGTH_START))
+
+            (== code codes/STRING)
+            (read-utf8! rdr (read-count! rdr))
+
+            :else
+            (internalRead rdr code))
+        ^objects arr (.-pcache-arr rdr)]
+    (aset arr idx o)
+    o))
+
+(defn- read-and-cache-obj! [^FressianReader rdr cache]
+  (if (identical? cache rdr)
+    (read-and-cache-priority! rdr)
+    (let [^ObjCache c cache
+          idx (obj-cache-add! c UNDER_CONSTRUCTION)
+          o (read-object! rdr)
+          ^objects arr (.-arr c)]
+      (aset arr idx o)
+      o)))
+
+(defn- lookup-cache-obj! [^FressianReader rdr cache index]
+  (if (identical? cache rdr)
+    (pcache-get! rdr index)
+    (obj-cache-get! cache index)))
+
+(defn- read-objects-array! [^FressianReader rdr length]
+  (let [^objects objects (object-array length)]
     (loop [i 0]
       (when (< i length)
         (aset objects i (read-object! rdr))
         (recur (inc i))))
     objects))
 
-(defn- handle-struct! [rdr tag fields]
+(defn- handle-struct! [^FressianReader rdr tag fields]
   (let [handler (get (.-handlers-map rdr) tag)]
     (if (nil? handler)
       (TaggedObject. tag (read-objects-array! rdr fields))
@@ -291,220 +438,143 @@
           (util/expected "chunked string" code (rawIn/bytes-read (.-raw-in rdr))))))
     (.toString sb)))
 
-(defn internalRead [rdr code]
+(defn internalRead [^FressianReader rdr code]
   (if (< code 0x80)
     ;; packed 1..7-byte integers (0x00..0x7F)
     (internalReadInt rdr code)
     (if (< code 0xA0)
       ;; packed priority cache (0x80..0x9F)
-      (lookup-cache! (priority-cache! rdr) (- code codes/PRIORITY_CACHE_PACKED_START))
-      (cond
-        ;; most frequent codes first
-        (== code codes/KEY)
-        (if-let [h (.-h-key rdr)] (h rdr "key" 2) (handle-struct! rdr "key" 2))
+      (pcache-get! rdr (- code codes/PRIORITY_CACHE_PACKED_START))
+      (if (< code 0xD0)
+        (if (< code 0xC0)
+          ;; 0xA0..0xBF: struct cache packed, typed arrays, UTF8
+          (cond
+            (< code codes/STRUCT_CACHE_PACKED_END)
+            (let [^StructType st (obj-cache-get! (struct-cache! rdr) (- code codes/STRUCT_CACHE_PACKED_START))]
+              (handle-struct! rdr (.-tag st) (.-fields st)))
 
-        (and (>= code codes/STRING_PACKED_LENGTH_START) (< code codes/STRING_PACKED_LENGTH_END))
-        (read-utf8! rdr (- code codes/STRING_PACKED_LENGTH_START))
+            (== code codes/DOUBLE_ARRAY) (handle-struct! rdr "double[]" 2)
+            (== code codes/LONG_ARRAY) (handle-struct! rdr "long[]" 2)
+            (== code codes/INT_ARRAY) (handle-struct! rdr "int[]" 2)
+            (== code codes/FLOAT_ARRAY) (handle-struct! rdr "float[]" 2)
+            (== code codes/BOOLEAN_ARRAY) (handle-struct! rdr "boolean[]" 2)
+            (== code codes/OBJECT_ARRAY) (handle-struct! rdr "Object[]" 2)
+            (== code codes/UTF8) (readUTF8 rdr)
 
-        (== code codes/STRING)
-        (read-utf8! rdr (read-count! rdr))
+            :else
+            (throw (ex-info (str "unmatched code: " code) {:code code})))
+          ;; 0xC0..0xCF: core struct tags & priority cache ops
+          (cond
+            (== code codes/KEY)
+            (if (.-default-core? rdr) (read-keyword! rdr) (handle-struct! rdr "key" 2))
 
-        (== code codes/PUT_PRIORITY_CACHE)
-        (read-and-cache! rdr (priority-cache! rdr))
+            (== code codes/PUT_PRIORITY_CACHE)
+            (read-and-cache-priority! rdr)
 
-        (== code codes/NULL)
-        nil
+            (== code codes/MAP)
+            (if (.-default-core? rdr) (read-map! rdr) (handle-struct! rdr "map" 1))
 
-        (== code codes/MAP)
-        (if-let [h (.-h-map rdr)] (h rdr "map" 1) (handle-struct! rdr "map" 1))
+            (== code codes/_UUID)
+            (if (.-default-core? rdr) (read-uuid! rdr) (handle-struct! rdr "uuid" 2))
 
-        (and (>= code codes/LIST_PACKED_LENGTH_START) (< code codes/LIST_PACKED_LENGTH_END))
-        (internalReadList rdr (- code codes/LIST_PACKED_LENGTH_START))
+            (== code codes/INST)
+            (if (.-default-core? rdr) (read-inst! rdr) (handle-struct! rdr "inst" 1))
 
-        (== code codes/LIST)
-        (internalReadList rdr (read-count! rdr))
+            (== code codes/SET)
+            (if (.-default-core? rdr) (read-set! rdr) (handle-struct! rdr "set" 1))
 
-        (== code codes/DOUBLE)
-        (read-double-raw! rdr)
+            (== code codes/SYM)
+            (if (.-default-core? rdr) (read-symbol! rdr) (handle-struct! rdr "sym" 2))
 
-        (== code codes/TRUE)
-        true
+            (== code codes/GET_PRIORITY_CACHE)
+            (pcache-get! rdr (read-count! rdr))
 
-        (== code codes/FALSE)
-        false
+            (== code codes/FOOTER)
+            (let [calculated-length (dec (rawIn/bytes-read (.-raw-in rdr)))
+                  magic (+ (* codes/FOOTER 16777216) (read-int24! rdr))]
+              (validateFooter rdr calculated-length magic)
+              (read-object! rdr))
 
-        (== code codes/_UUID)
-        (if-let [h (.-h-uuid rdr)] (h rdr "uuid" 2) (handle-struct! rdr "uuid" 2))
+            (== code codes/REGEX) (handle-struct! rdr "regex" 1)
+            (== code codes/URI) (handle-struct! rdr "uri" 1)
+            (== code codes/BIGINT) (handle-struct! rdr "bigint" 1)
+            (== code codes/BIGDEC) (handle-struct! rdr "bigdec" 2)
+            (== code codes/ERROR) (read-object! rdr)
 
-        (== code codes/INST)
-        (if-let [h (.-h-inst rdr)] (h rdr "inst" 1) (handle-struct! rdr "inst" 1))
+            :else
+            (throw (ex-info (str "unmatched code: " code) {:code code}))))
+        (if (< code 0xF0)
+          ;; 0xD0..0xEF: strings, lists, bytes, structtype
+          (cond
+            (and (>= code codes/STRING_PACKED_LENGTH_START) (< code codes/STRING_PACKED_LENGTH_END))
+            (read-utf8! rdr (- code codes/STRING_PACKED_LENGTH_START))
 
-        (== code codes/SET)
-        (if-let [h (.-h-set rdr)] (h rdr "set" 1) (handle-struct! rdr "set" 1))
+            (== code codes/STRING)
+            (read-utf8! rdr (read-count! rdr))
 
-        (== code codes/SYM)
-        (if-let [h (.-h-sym rdr)] (h rdr "sym" 2) (handle-struct! rdr "sym" 2))
+            (and (>= code codes/LIST_PACKED_LENGTH_START) (< code codes/LIST_PACKED_LENGTH_END))
+            (internalReadList rdr (- code codes/LIST_PACKED_LENGTH_START))
 
-        (== code codes/GET_PRIORITY_CACHE)
-        (lookup-cache! (priority-cache! rdr) (read-count! rdr))
+            (== code codes/LIST)
+            (internalReadList rdr (read-count! rdr))
 
-        (== code 0xFF)
-        -1
+            (< code codes/BYTES_PACKED_LENGTH_END)
+            (read-fully! rdr (- code codes/BYTES_PACKED_LENGTH_START))
 
-        (== code codes/INT)
-        (read-int64! rdr)
+            (== code codes/BYTES)
+            (read-fully! rdr (read-count! rdr))
 
-        (== code codes/DOUBLE_0)
-        0.0
+            (== code codes/STRUCTTYPE)
+            (let [tag (read-object! rdr)
+                  n-fields (read-count! rdr)]
+              (obj-cache-add! (struct-cache! rdr) (StructType. tag n-fields))
+              (handle-struct! rdr tag n-fields))
 
-        (== code codes/DOUBLE_1)
-        1.0
+            (== code codes/BYTES_CHUNK)
+            (internalReadChunkedBytes rdr)
 
-        (== code codes/FLOAT)
-        (read-float-raw! rdr)
+            (== code codes/STRING_CHUNK)
+            (internalReadChunkedString rdr (read-count! rdr))
 
-        (and (>= code codes/BYTES_PACKED_LENGTH_START) (< code codes/BYTES_PACKED_LENGTH_END))
-        (read-fully! rdr (- code codes/BYTES_PACKED_LENGTH_START))
+            (== code codes/BEGIN_CLOSED_LIST)
+            (let [handler (getHandler- rdr "list")]
+              (handler (readClosedList rdr)))
 
-        (== code codes/BYTES)
-        (read-fully! rdr (read-count! rdr))
+            (== code codes/BEGIN_OPEN_LIST)
+            (let [handler (getHandler- rdr "list")]
+              (handler (readOpenList rdr)))
 
-        (== code codes/BYTES_CHUNK)
-        (internalReadChunkedBytes rdr)
+            :else
+            (throw (ex-info (str "unmatched code: " code) {:code code})))
+          ;; 0xF0..0xFF: primitives, struct, reset
+          (cond
+            (== code codes/DOUBLE) (read-double-raw! rdr)
+            (== code codes/NULL) nil
+            (== code codes/TRUE) true
+            (== code codes/FALSE) false
+            (== code codes/INT) (read-int64! rdr)
+            (== code codes/DOUBLE_0) 0.0
+            (== code codes/DOUBLE_1) 1.0
+            (== code 0xFF) -1
+            (== code codes/FLOAT) (read-float-raw! rdr)
 
-        (== code codes/STRING_CHUNK)
-        (internalReadChunkedString rdr (read-count! rdr))
+            (== code codes/STRUCT)
+            (let [^StructType st (obj-cache-get! (struct-cache! rdr) (read-count! rdr))]
+              (handle-struct! rdr (.-tag st) (.-fields st)))
 
-        (and (>= code codes/STRUCT_CACHE_PACKED_START) (< code codes/STRUCT_CACHE_PACKED_END))
-        (let [struct-type (lookup-cache! (struct-cache! rdr) (- code codes/STRUCT_CACHE_PACKED_START))]
-          (handle-struct! rdr (.-tag ^StructType struct-type) (.-fields ^StructType struct-type)))
+            (== code codes/RESET_CACHES)
+            (do (resetCaches rdr) (read-object! rdr))
 
-        (== code codes/STRUCTTYPE)
-        (let [tag (read-object! rdr)
-              n-fields (read-count! rdr)]
-          (.add (struct-cache! rdr) (StructType. tag n-fields))
-          (handle-struct! rdr tag n-fields))
+            :else
+            (throw (ex-info (str "unmatched code: " code) {:code code}))))))))
 
-        (== code codes/STRUCT)
-        (let [struct-type (lookup-cache! (struct-cache! rdr) (read-count! rdr))]
-          (handle-struct! rdr (.-tag ^StructType struct-type) (.-fields ^StructType struct-type)))
-
-        (== code codes/BEGIN_CLOSED_LIST)
-        (let [handler (getHandler- rdr "list")]
-          (handler (readClosedList rdr)))
-
-        (== code codes/BEGIN_OPEN_LIST)
-        (let [handler (getHandler- rdr "list")]
-          (handler (readOpenList rdr)))
-
-        (== code codes/FOOTER)
-        (let [calculated-length (dec (rawIn/bytes-read (.-raw-in rdr)))
-              magic (+ (bit-shift-left codes/FOOTER 24) (read-int24! rdr))]
-          (validateFooter rdr calculated-length magic)
-          (read-object! rdr))
-
-        (== code codes/REGEX) (handle-struct! rdr "regex" 1)
-        (== code codes/URI) (handle-struct! rdr "uri" 1)
-        (== code codes/BIGINT) (handle-struct! rdr "bigint" 1)
-        (== code codes/BIGDEC) (handle-struct! rdr "bigdec" 2)
-        (== code codes/INT_ARRAY) (handle-struct! rdr "int[]" 2)
-        (== code codes/LONG_ARRAY) (handle-struct! rdr "long[]" 2)
-        (== code codes/FLOAT_ARRAY) (handle-struct! rdr "float[]" 2)
-        (== code codes/DOUBLE_ARRAY) (handle-struct! rdr "double[]" 2)
-        (== code codes/BOOLEAN_ARRAY) (handle-struct! rdr "boolean[]" 2)
-        (== code codes/OBJECT_ARRAY) (handle-struct! rdr "Object[]" 2)
-
-        (== code codes/UTF8)
-        (readUTF8 rdr)
-
-        (== code codes/ERROR)
-        (read-object! rdr)
-
-        (== code codes/RESET_CACHES)
-        (do (resetCaches rdr) (read-object! rdr))
-
-        :else
-        (throw (ex-info (str "unmatched code: " code) {:code code}))))))
-
-(deftype FressianReader [in raw-in fast-br handlers-map lookup
-                         h-map h-set h-key h-sym h-uuid h-inst
-                         ^:unsynchronized-mutable priorityCache
-                         ^:unsynchronized-mutable structCache
-                         ^:unsynchronized-mutable kwNsIdx
-                         ^:unsynchronized-mutable kwCache]
-  IFressianReader
-  (readNextCode [this] (read-byte! this))
-  (readInt [this] (read-int! this))
-  (readInt32 [this] (read-count! this))
-  (readCount- [this] (read-count! this))
-  (read- [this code] (internalRead this code))
-  (readObject [this] (read-object! this))
-  (readFloat [this]
-    (let [code (read-byte! this)]
-      (if (== code codes/FLOAT)
-        (read-float-raw! this)
-        (let [o (internalRead this code)]
-          (if (number? o) o (util/expected "float" code (rawIn/bytes-read raw-in) o))))))
-  (readDouble [this] (internalReadDouble this (read-byte! this)))
-  (readBoolean [this]
-    (let [code (read-byte! this)]
-      (cond
-        (== code codes/TRUE) true
-        (== code codes/FALSE) false
-        :else
-        (let [o (internalRead this code)]
-          (if (boolean? o) o (util/expected "boolean" code (rawIn/bytes-read raw-in) o))))))
-
-  (getStructCache- [this] (struct-cache! this))
-  (getPriorityCache- [this] (priority-cache! this))
-  (resetCaches [this]
-    (when priorityCache (.clear ^java.util.ArrayList priorityCache))
-    (when structCache (.clear ^java.util.ArrayList structCache))
-    (when kwNsIdx
-      (set! (.-kwNsIdx this) nil)
-      (set! (.-kwCache this) nil)))
-  (getHandler- [_this tag]
-    (let [handler (get handlers-map tag)]
-      (if (nil? handler)
-        (throw (ex-info (str "no read handler for tag: " (pr-str tag)) {}))
-        handler)))
-  (handleStruct- [this tag fields] (handle-struct! this tag fields))
-  (readObjects- [this length] (read-objects-array! this length))
-  (readClosedList [this]
-    (loop [objects (transient [])]
-      (let [code (read-byte! this)]
-        (if (== code codes/END_COLLECTION)
-          (persistent! objects)
-          (recur (conj! objects (internalRead this code)))))))
-  (readOpenList [this]
-    (loop [objects (transient [])]
-      (let [code (try (read-byte! this) (catch Exception _ codes/END_COLLECTION))]
-        (if (== code codes/END_COLLECTION)
-          (persistent! objects)
-          (recur (conj! objects (internalRead this code)))))))
-  (readAndCacheObject- [this cache] (read-and-cache! this cache))
-  (lookupCache [_this cache index] (lookup-cache! cache index))
-  (validateFooter [this]
-    (let [calculated-length (rawIn/bytes-read raw-in)
-          magic-from-stream (rawIn/read-int32! raw-in)]
-      (validateFooter this calculated-length magic-from-stream)))
-  (validateFooter [this calculated-length magic-from-stream]
-    (if-not (== magic-from-stream codes/FOOTER_MAGIC)
-      (throw (ex-info (str "Invalid footer magic, expected " codes/FOOTER_MAGIC " got " magic-from-stream) {}))
-      (let [length-from-stream (rawIn/read-int32! raw-in)]
-        (if-not (== length-from-stream calculated-length)
-          (throw (ex-info (str "Invalid footer length, expected " calculated-length " got " length-from-stream) {}))
-          (do
-            (rawIn/validate-checksum! raw-in)
-            (resetCaches this)))))))
-
-(defn- read-set-entries [rdr len]
+(defn- read-set-entries [^FressianReader rdr len]
   (loop [i 0 s (transient #{})]
     (if (< i len)
       (recur (inc i) (conj! s (read-object! rdr)))
       (persistent! s))))
 
-(defn readSet [rdr _ _]
+(defn- read-set! [^FressianReader rdr]
   (let [code (read-byte! rdr)]
     (cond
       (and (>= code codes/LIST_PACKED_LENGTH_START)
@@ -516,6 +586,9 @@
 
       :else
       (into #{} (internalRead rdr code)))))
+
+(defn readSet [rdr _ _]
+  (read-set! rdr))
 
 (def ^:private array-map-cutoff
   "clojure.data.fressian's map read handler builds a PersistentArrayMap when
@@ -529,34 +602,29 @@
     (apply array-map kvs)
     (apply hash-map kvs)))
 
-(defn- read-map-entries [rdr len]
-  (let [pairs (bit-shift-right len 1)
-        kw? *keywordize-keys*]
-    (cond
-      (zero? pairs) {}
+(defn- read-map-entries [^FressianReader rdr len]
+  (let [pairs (quot len 2)]
+    (if (zero? pairs)
+      {}
+      (let [init (if (< len array-map-cutoff)
+                   (transient {})
+                   (transient clojure.lang.PersistentHashMap/EMPTY))]
+        (if-not *keywordize-keys*
+          (loop [i 0 m init]
+            (if (< i pairs)
+              (let [k (read-object! rdr)
+                    v (read-object! rdr)]
+                (recur (inc i) (assoc! m k v)))
+              (persistent! m)))
+          (loop [i 0 m init]
+            (if (< i pairs)
+              (let [k (read-object! rdr)
+                    k (if (string? k) (keyword k) k)
+                    v (read-object! rdr)]
+                (recur (inc i) (assoc! m k v)))
+              (persistent! m))))))))
 
-      (< len array-map-cutoff)
-      (loop [i 0 m (transient {})]
-        (if (< i pairs)
-          (let [k (read-object! rdr)
-                k (if (and kw? (string? k)) (keyword k) k)
-                v (read-object! rdr)]
-            (recur (inc i) (assoc! m k v)))
-          (persistent! m)))
-
-      :else
-      (let [k0 (read-object! rdr)
-            k0 (if (and kw? (string? k0)) (keyword k0) k0)
-            v0 (read-object! rdr)]
-        (loop [i 1 m (transient (hash-map k0 v0))]
-          (if (< i pairs)
-            (let [k (read-object! rdr)
-                  k (if (and kw? (string? k)) (keyword k) k)
-                  v (read-object! rdr)]
-              (recur (inc i) (assoc! m k v)))
-            (persistent! m)))))))
-
-(defn readMap [rdr _ _]
+(defn- read-map! [^FressianReader rdr]
   (let [code (read-byte! rdr)]
     (cond
       (and (>= code codes/LIST_PACKED_LENGTH_START)
@@ -579,64 +647,128 @@
             kvs
             (map-indexed (fn [i x] (if (and (even? i) (string? x)) (keyword x) x)) kvs)))))))
 
-(defn readIntArray [rdr _ _]
+(defn readMap [rdr _ _]
+  (read-map! rdr))
+
+(defn readIntArray [^FressianReader rdr _ _]
   (let [length (read-int! rdr)
-        arr (int-array length)]
-    (dotimes [i length] (aset arr i (read-int! rdr)))
+        ^ints arr (int-array length)]
+    (loop [i 0]
+      (when (< i length)
+        (aset arr i (read-int! rdr))
+        (recur (inc i))))
     arr))
 
-(defn readLongArray [rdr _ _]
+(defn readLongArray [^FressianReader rdr _ _]
   (let [length (read-int! rdr)
-        arr (long-array length)]
-    (dotimes [i length] (aset arr i (read-int! rdr)))
+        ^longs arr (long-array length)]
+    (loop [i 0]
+      (when (< i length)
+        (aset arr i (read-int! rdr))
+        (recur (inc i))))
     arr))
 
-(defn readFloatArray [rdr _ _]
+(defn readFloatArray [^FressianReader rdr _ _]
   (let [length (read-int! rdr)
-        arr (float-array length)]
-    (dotimes [i length] (aset arr i (readFloat rdr)))
+        ^floats arr (float-array length)]
+    (if-let [^fress.impl.buffer.BufferReader br (.-fast-br rdr)]
+      (loop [i 0]
+        (when (< i length)
+          (let [code (buf/br-read-u8! br)
+                v (if (== code codes/FLOAT)
+                    (Float/intBitsToFloat (unchecked-int (buf/br-read-u32! br)))
+                    (let [o (internalRead rdr code)]
+                      (if (number? o) o (util/expected "float" code (rawIn/bytes-read (.-raw-in rdr)) o))))]
+            (aset arr i (float v))
+            (recur (inc i)))))
+      (dotimes [i length] (aset arr i (float (readFloat rdr)))))
     arr))
 
-(defn readDoubleArray [rdr _ _]
+(defn readDoubleArray [^FressianReader rdr _ _]
   (let [length (read-int! rdr)
-        arr (double-array length)]
-    (dotimes [i length] (aset arr i (internalReadDouble rdr (read-byte! rdr))))
+        ^doubles arr (double-array length)]
+    (if-let [^fress.impl.buffer.BufferReader br (.-fast-br rdr)]
+      (loop [i 0]
+        (when (< i length)
+          (let [code (buf/br-read-u8! br)
+                v (cond
+                    (== code codes/DOUBLE) (Double/longBitsToDouble (buf/br-read-i64! br))
+                    (== code codes/DOUBLE_0) 0.0
+                    (== code codes/DOUBLE_1) 1.0
+                    :else (double (internalReadDouble rdr code)))]
+            (aset arr i v)
+            (recur (inc i)))))
+      (dotimes [i length] (aset arr i (double (internalReadDouble rdr (read-byte! rdr))))))
     arr))
 
-(defn readObjectArray [rdr _ _]
+(defn readObjectArray [^FressianReader rdr _ _]
   (let [length (read-int! rdr)
-        arr (object-array length)]
-    (dotimes [i length] (aset arr i (read-object! rdr)))
+        ^objects arr (object-array length)]
+    (loop [i 0]
+      (when (< i length)
+        (aset arr i (read-object! rdr))
+        (recur (inc i))))
     arr))
 
-(defn readBooleanArray [rdr _ _]
+(defn readBooleanArray [^FressianReader rdr _ _]
   (let [length (read-int! rdr)
-        arr (boolean-array length)]
-    (dotimes [i length] (aset arr i (readBoolean rdr)))
+        ^booleans arr (boolean-array length)]
+    (loop [i 0]
+      (when (< i length)
+        (let [code (read-byte! rdr)
+              v (cond
+                  (== code codes/TRUE) true
+                  (== code codes/FALSE) false
+                  :else
+                  (let [o (internalRead rdr code)]
+                    (if (boolean? o) o (util/expected "boolean" code (rawIn/bytes-read (.-raw-in rdr)) o))))]
+          (aset arr i v)
+          (recur (inc i)))))
     arr))
 
 (defn- bytes->long
-  "MSB-first signed 64-bit reconstruction from 8 already-read bytes at off —
-  same wraparound-is-correct reasoning as fress.impl.raw-input/read-unsigned-msb."
+  "MSB-first signed 64-bit reconstruction from 8 already-read bytes at off."
   [^bytes bs off]
-  (loop [i 0 acc 0]
-    (if (== i 8)
-      acc
-      (recur (inc i) (+ (bit-shift-left acc 8) (bit-and (aget bs (+ off i)) 0xFF))))))
+  (let [hi (+ (* (aget bs off) 16777216)
+              (* (bit-and (aget bs (+ off 1)) 0xFF) 65536)
+              (* (bit-and (aget bs (+ off 2)) 0xFF) 256)
+              (bit-and (aget bs (+ off 3)) 0xFF))
+        lo (+ (* (bit-and (aget bs (+ off 4)) 0xFF) 16777216)
+              (* (bit-and (aget bs (+ off 5)) 0xFF) 65536)
+              (* (bit-and (aget bs (+ off 6)) 0xFF) 256)
+              (bit-and (aget bs (+ off 7)) 0xFF))]
+    (+ (* hi 4294967296) lo)))
+
+(defn- read-uuid! [^FressianReader rdr]
+  (if-let [^fress.impl.buffer.BufferReader br (.-fast-br rdr)]
+    (let [code (buf/br-read-u8! br)]
+      (if (== code codes/BYTES)
+        (let [len-code (buf/br-read-u8! br)
+              len (if (<= len-code 0x3F) len-code (internalReadInt rdr len-code))]
+          (if (== len 16)
+            (let [msb (buf/br-read-i64! br)
+                  lsb (buf/br-read-i64! br)]
+              (java.util.UUID. msb lsb))
+            (throw (ex-info (str "invalid UUID buffer size:" len) {}))))
+        (let [^bytes bytes (internalRead rdr code)]
+          (when-not (== (alength bytes) 16)
+            (throw (ex-info (str "invalid UUID buffer size:" (alength bytes)) {})))
+          (java.util.UUID. (bytes->long bytes 0) (bytes->long bytes 8)))))
+    (let [code (read-byte! rdr)]
+      (if (== code codes/BYTES)
+        (let [len (read-count! rdr)]
+          (if (== len 16)
+            (let [msb (read-int64! rdr)
+                  lsb (read-int64! rdr)]
+              (java.util.UUID. msb lsb))
+            (throw (ex-info (str "invalid UUID buffer size:" len) {}))))
+        (let [^bytes bytes (internalRead rdr code)]
+          (when-not (== (alength bytes) 16)
+            (throw (ex-info (str "invalid UUID buffer size:" (alength bytes)) {})))
+          (java.util.UUID. (bytes->long bytes 0) (bytes->long bytes 8)))))))
 
 (defn readUUID [rdr _ _]
-  (let [code (read-byte! rdr)]
-    (if (== code codes/BYTES)
-      (let [len (read-count! rdr)]
-        (if (== len 16)
-          (let [msb (read-int64! rdr)
-                lsb (read-int64! rdr)]
-            (java.util.UUID. msb lsb))
-          (throw (ex-info (str "invalid UUID buffer size:" len) {}))))
-      (let [^bytes bytes (internalRead rdr code)]
-        (when-not (== (alength bytes) 16)
-          (throw (ex-info (str "invalid UUID buffer size:" (alength bytes)) {})))
-        (java.util.UUID. (bytes->long bytes 0) (bytes->long bytes 8))))))
+  (read-uuid! rdr))
 
 (defn readRegex [rdr _ _]
   (re-pattern (read-object! rdr)))
@@ -644,52 +776,96 @@
 (defn readUri [rdr _ _]
   (java.net.URI. (read-object! rdr)))
 
-(defn readInst [rdr _ _]
+(defn- read-inst! [^FressianReader rdr]
   (java.util.Date. (long (read-int! rdr))))
 
-(defn- ensure-kw-cache! [rdr]
-  (or (.-kwNsIdx rdr)
-      (let [ns-idx (int-array 32)]
-        (dotimes [i 32] (aset ns-idx i -2))
-        (set! (.-kwNsIdx rdr) ns-idx)
-        (set! (.-kwCache rdr) (object-array 32))
-        ns-idx)))
+(defn readInst [rdr _ _]
+  (read-inst! rdr))
 
-(defn readKeyword [rdr _ _]
-  (let [c1 (read-byte! rdr)
-        ns-slot (cond
-                  (== c1 codes/NULL) -1
-                  (and (>= c1 codes/PRIORITY_CACHE_PACKED_START)
-                       (< c1 codes/PRIORITY_CACHE_PACKED_END))
-                  (- c1 codes/PRIORITY_CACHE_PACKED_START)
-                  :else -2)]
-    (if (>= ns-slot -1)
+(defn- ensure-kw-cache! ^KwCache [^FressianReader rdr]
+  (or (.-kwCache rdr)
+      (let [^ints ns-idx (int-array 32)]
+        (dotimes [i 32] (aset ns-idx i -2))
+        (let [kc (KwCache. ns-idx (object-array 32))]
+          (set! (.-kwCache rdr) kc)
+          kc))))
+
+(defn- read-keyword! [^FressianReader rdr]
+  (let [c1 (read-byte! rdr)]
+    (cond
+      (== c1 codes/NULL)
       (let [c2 (read-byte! rdr)]
-        (if (and (>= c2 codes/PRIORITY_CACHE_PACKED_START)
-                 (< c2 codes/PRIORITY_CACHE_PACKED_END))
+        (cond
+          (== c2 codes/PUT_PRIORITY_CACHE)
+          (keyword nil (read-and-cache-priority! rdr))
+
+          (and (>= c2 codes/PRIORITY_CACHE_PACKED_START)
+               (< c2 codes/PRIORITY_CACHE_PACKED_END))
           (let [name-slot (- c2 codes/PRIORITY_CACHE_PACKED_START)
-                ns-idx (ensure-kw-cache! rdr)
-                kw-arr (.-kwCache rdr)]
+                kc (ensure-kw-cache! rdr)
+                ^ints ns-idx (.-ns-idx kc)
+                ^objects kw-arr (.-kws kc)]
+            (if (== (aget ns-idx name-slot) -1)
+              (aget kw-arr name-slot)
+              (let [name-str (pcache-get! rdr name-slot)
+                    kw (keyword nil name-str)]
+                (when (string? name-str)
+                  (aset ns-idx name-slot -1)
+                  (aset kw-arr name-slot kw))
+                kw)))
+
+          :else
+          (keyword nil (internalRead rdr c2))))
+
+      (and (>= c1 codes/PRIORITY_CACHE_PACKED_START)
+           (< c1 codes/PRIORITY_CACHE_PACKED_END))
+      (let [ns-slot (- c1 codes/PRIORITY_CACHE_PACKED_START)
+            c2 (read-byte! rdr)]
+        (cond
+          (and (>= c2 codes/PRIORITY_CACHE_PACKED_START)
+               (< c2 codes/PRIORITY_CACHE_PACKED_END))
+          (let [name-slot (- c2 codes/PRIORITY_CACHE_PACKED_START)
+                kc (ensure-kw-cache! rdr)
+                ^ints ns-idx (.-ns-idx kc)
+                ^objects kw-arr (.-kws kc)]
             (if (== (aget ns-idx name-slot) ns-slot)
               (aget kw-arr name-slot)
-              (let [pc (priority-cache! rdr)
-                    ns-str (if (== ns-slot -1) nil (lookup-cache! pc ns-slot))
-                    name-str (lookup-cache! pc name-slot)
+              (let [ns-str (pcache-get! rdr ns-slot)
+                    name-str (pcache-get! rdr name-slot)
                     kw (keyword ns-str name-str)]
                 (when (and (or (nil? ns-str) (string? ns-str)) (string? name-str))
                   (aset ns-idx name-slot ns-slot)
                   (aset kw-arr name-slot kw))
                 kw)))
-          (let [ns-str (if (== ns-slot -1)
-                         nil
-                         (lookup-cache! (priority-cache! rdr) ns-slot))]
-            (keyword ns-str (internalRead rdr c2)))))
+
+          (== c2 codes/PUT_PRIORITY_CACHE)
+          (let [ns-str (pcache-get! rdr ns-slot)]
+            (keyword ns-str (read-and-cache-priority! rdr)))
+
+          :else
+          (keyword (pcache-get! rdr ns-slot) (internalRead rdr c2))))
+
+      (== c1 codes/PUT_PRIORITY_CACHE)
+      (let [ns-str (read-and-cache-priority! rdr)
+            c2 (read-byte! rdr)
+            name-str (if (== c2 codes/PUT_PRIORITY_CACHE)
+                       (read-and-cache-priority! rdr)
+                       (internalRead rdr c2))]
+        (keyword ns-str name-str))
+
+      :else
       (let [ns-str (internalRead rdr c1)
             name-str (read-object! rdr)]
         (keyword ns-str name-str)))))
 
-(defn readSymbol [rdr _ _]
+(defn readKeyword [rdr _ _]
+  (read-keyword! rdr))
+
+(defn- read-symbol! [^FressianReader rdr]
   (symbol (read-object! rdr) (read-object! rdr)))
+
+(defn readSymbol [rdr _ _]
+  (read-symbol! rdr))
 
 (defn readRecord [rdr tag component-count name->map-ctor]
   (let [rname (read-object! rdr)
@@ -758,16 +934,17 @@
                    (table/add-handlers (table/from-table default-read-handlers) user-handlers))
         handlers-map (table/as-map handlers)
         default-effective (effective-read-map handlers-map nil)
-        default-lookup (make-read-lookup default-effective)]
+        default-lookup (make-read-lookup default-effective)
+        default-core? (and (identical? (get handlers-map "map") readMap)
+                           (identical? (get handlers-map "set") readSet)
+                           (identical? (get handlers-map "key") readKeyword)
+                           (identical? (get handlers-map "sym") readSymbol)
+                           (identical? (get handlers-map "uuid") readUUID)
+                           (identical? (get handlers-map "inst") readInst))]
     {:handlers-map handlers-map
      :default-effective default-effective
      :default-lookup default-lookup
-     :h-map (get handlers-map "map")
-     :h-set (get handlers-map "set")
-     :h-key (get handlers-map "key")
-     :h-sym (get handlers-map "sym")
-     :h-uuid (get handlers-map "uuid")
-     :h-inst (get handlers-map "inst")}))
+     :default-core? default-core?}))
 
 (def ^:private default-read-bundle
   (make-read-bundle nil))
@@ -797,18 +974,19 @@
 (declare valid-user-handlers?)
 
 (defn- get-read-bundle [user-handlers]
-  (if (empty? user-handlers)
-    (do
-      (when (some? user-handlers)
-        (assert (valid-user-handlers? user-handlers)))
-      default-read-bundle)
+  (if (nil? user-handlers)
+    default-read-bundle
     (let [c @read-bundle-cache]
       (if (identical? user-handlers (:last-k c))
         (:last-v c)
-        (or (lookup-read-bundle-entry (:entries c) user-handlers)
-            (do
-              (assert (valid-user-handlers? user-handlers))
-              (cache-read-bundle! user-handlers (make-read-bundle user-handlers))))))))
+        (if (empty? user-handlers)
+          (do
+            (assert (valid-user-handlers? user-handlers))
+            default-read-bundle)
+          (or (lookup-read-bundle-entry (:entries c) user-handlers)
+              (do
+                (assert (valid-user-handlers? user-handlers))
+                (cache-read-bundle! user-handlers (make-read-bundle user-handlers)))))))))
 
 (defn build-lookup
   [user-handlers name->map-ctor]
@@ -843,23 +1021,22 @@
             (assert (valid-name->map-ctor? name->map-ctor)))
         _ (when offset
             (assert (util/valid-pointer? offset) "fress.reader/reader given invalid pointer as offset"))
-        offset (or offset 0)
+        off (long (or offset 0))
         checksum? (boolean checksum?)
         eff-map (if (nil? name->map-ctor)
                   (:default-effective bundle)
                   (effective-read-map (:handlers-map bundle) name->map-ctor))
-        lookup (if (nil? name->map-ctor)
-                 (:default-lookup bundle)
-                 (make-read-lookup eff-map))
-        raw-in (rawIn/raw-input in offset checksum?)
-        fast-br (when (and (not checksum?)
-                           (instance? fress.impl.raw_input.RawInput raw-in)
-                           (.-br? ^fress.impl.raw_input.RawInput raw-in))
-                  (.-in ^fress.impl.raw_input.RawInput raw-in))]
-    (FressianReader. in raw-in fast-br eff-map lookup
-                     (:h-map bundle) (:h-set bundle) (:h-key bundle)
-                     (:h-sym bundle) (:h-uuid bundle) (:h-inst bundle)
-                     nil nil nil nil)))
+        default-core? (boolean (:default-core? bundle))]
+    (if (and (not checksum?) (bytes? in))
+      (let [br (buf/->BufferReader in off (alength ^bytes in) off)
+            raw-in (rawIn/->RawInput br nil true)]
+        (FressianReader. raw-in br eff-map default-core? nil 0 nil nil))
+      (let [raw-in (rawIn/raw-input in off checksum?)
+            fast-br (when (and (not checksum?)
+                               (instance? fress.impl.raw_input.RawInput raw-in)
+                               (.-br? ^fress.impl.raw_input.RawInput raw-in))
+                      (.-in ^fress.impl.raw_input.RawInput raw-in))]
+        (FressianReader. raw-in fast-br eff-map default-core? nil 0 nil nil)))))
 
 (defn reader
   [in & {:keys [handlers checksum? offset name->map-ctor]
