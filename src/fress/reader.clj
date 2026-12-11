@@ -19,8 +19,7 @@
     data structure — readAndCacheObject- reserves a slot with a sentinel
     value *before* recursively reading the object, specifically so a
     circular reference back to that same slot resolves correctly) use a
-    real java.util.ArrayList directly, exactly like upstream's own
-    ArrayList usage, rather than reinventing a growable vector.
+    backing object-array directly rather than reinventing a growable vector.
 
   - FressianReader is a deftype with explicit ^:unsynchronized-mutable
     fields, not a defrecord: upstream's defrecord + set! on priorityCache/
@@ -46,7 +45,9 @@
             [fress.impl.table :as table]
             [fress.impl.bigint :as bn]
             [fress.impl.bigdec :as bd]
-            [fress.util :as util]))
+            [fress.util :as util])
+  (:import [java.nio ByteBuffer]
+           [java.nio.charset StandardCharsets]))
 
 (def ^:dynamic *keywordize-keys* false) ;; this can be lossy!
 
@@ -75,61 +76,903 @@
   (getStructCache- [this])
   (resetCaches [this]))
 
+(defprotocol IReaderFast
+  (fastReadU8- [this])
+  (fastReadU16- [this])
+  (fastReadU24- [this])
+  (fastReadU32- [this])
+  (fastReadU40- [this])
+  (fastReadU48- [this])
+  (fastReadI64- [this])
+  (fastReadDouble- [this])
+  (fastReadBytes- [this length])
+  (fastReadUtf8- [this length])
+  (fastReadObj- [this])
+  (fastReadCode- [this code])
+  (fastReadKeyword- [this])
+  (fastReadAndCachePriority- [this])
+  (fastPcacheGet- [this index])
+  (fastReadMapEntries- [this len])
+  (fastReadList- [this length])
+  (fastReadDoubleArr- [this length])
+  (fastReadUuid- [this])
+  (fastSyncPos- [this]))
+
 (def UNDER_CONSTRUCTION (Object.))
 
 (deftype ObjCache [^:unsynchronized-mutable arr
                    ^:unsynchronized-mutable ^long len])
 
-(deftype KwCache [ns-idx kws])
+(def ^:private array-map-cutoff
+  "clojure.data.fressian's map read handler builds a PersistentArrayMap when
+  the flat key/value list is shorter than 16 -- fewer than 8 entries -- and a
+  PersistentHashMap at or above it. Matched exactly so a map read off the wire
+  has the same type, and so the same iteration order, as it does on the JVM."
+  16)
 
-(declare internalRead internalReadInt read-byte! read-int! read-count! read-object!
+(declare internalRead internalReadInt read-int! read-count! read-object!
          read-float-raw! internalReadDouble handle-struct! read-objects-array!
-         read-and-cache-obj! lookup-cache-obj! struct-cache!
-         read-keyword! read-map! read-set! read-uuid! read-inst! read-symbol!)
+         read-and-cache-obj! lookup-cache-obj! struct-cache! obj-cache-add! obj-cache-get!
+         read-map! read-set! read-inst! read-symbol! bytes->long
+         internalReadChunkedBytes internalReadChunkedString readUTF8)
 
-(deftype FressianReader [raw-in fast-br handlers-map ^boolean default-core?
+(defn- decode-utf8-slice
+  ^String [^bytes b p len]
+  (if (zero? len)
+    ""
+    (if (and (<= len 32) (buf/ascii-slice? b p len))
+      (String. b 0 p len)
+      (String. b p len StandardCharsets/UTF_8))))
+
+(deftype FressianReader [raw-in fast-br ^bytes fast-backing ^long fast-end
+                         handlers-map ^boolean default-core?
+                         ^:unsynchronized-mutable ^long fast-pos
+                         ^:unsynchronized-mutable fast-bb
                          ^:unsynchronized-mutable pcache-arr
                          ^:unsynchronized-mutable ^long pcache-len
                          ^:unsynchronized-mutable structCache
-                         ^:unsynchronized-mutable kwCache]
+                         ^:unsynchronized-mutable kw-ns-idx
+                         ^:unsynchronized-mutable kw-arr]
+  IReaderFast
+  (fastSyncPos- [_this]
+    (when fast-backing
+      (set! (.-pos ^fress.impl.buffer.BufferReader fast-br) fast-pos)))
+
+  (fastReadU8- [_this]
+    (if fast-backing
+      (let [p fast-pos]
+        (when (>= p fast-end) (throw (ex-info "EOF" {})))
+        (set! fast-pos (inc p))
+        (let [^bytes b fast-backing]
+          (bit-and (aget b p) 0xFF)))
+      (if fast-br
+        (buf/fastReadU8 fast-br)
+        (rawIn/read-byte! raw-in))))
+
+  (fastReadU16- [_this]
+    (if fast-backing
+      (let [p fast-pos
+            np (+ p 2)]
+        (when (> np fast-end) (throw (ex-info "EOF" {})))
+        (set! fast-pos np)
+        (let [^bytes b fast-backing]
+          (+ (* (bit-and (aget b p) 0xFF) 256)
+             (bit-and (aget b (+ p 1)) 0xFF))))
+      (if fast-br
+        (buf/fastReadU16 fast-br)
+        (rawIn/read-int16! raw-in))))
+
+  (fastReadU24- [_this]
+    (if fast-backing
+      (let [p fast-pos
+            np (+ p 3)]
+        (when (> np fast-end) (throw (ex-info "EOF" {})))
+        (set! fast-pos np)
+        (let [^bytes b fast-backing]
+          (+ (* (bit-and (aget b p) 0xFF) 65536)
+             (* (bit-and (aget b (+ p 1)) 0xFF) 256)
+             (bit-and (aget b (+ p 2)) 0xFF))))
+      (if fast-br
+        (buf/fastReadU24 fast-br)
+        (rawIn/read-int24! raw-in))))
+
+  (fastReadU32- [_this]
+    (if fast-backing
+      (let [p fast-pos
+            np (+ p 4)]
+        (when (> np fast-end) (throw (ex-info "EOF" {})))
+        (set! fast-pos np)
+        (let [^bytes b fast-backing]
+          (+ (* (bit-and (aget b p) 0xFF) 16777216)
+             (* (bit-and (aget b (+ p 1)) 0xFF) 65536)
+             (* (bit-and (aget b (+ p 2)) 0xFF) 256)
+             (bit-and (aget b (+ p 3)) 0xFF))))
+      (if fast-br
+        (buf/fastReadU32 fast-br)
+        (rawIn/read-int32! raw-in))))
+
+  (fastReadU40- [_this]
+    (if fast-backing
+      (let [p fast-pos
+            np (+ p 5)]
+        (when (> np fast-end) (throw (ex-info "EOF" {})))
+        (set! fast-pos np)
+        (let [^bytes b fast-backing]
+          (+ (* (bit-and (aget b p) 0xFF) 4294967296)
+             (* (bit-and (aget b (+ p 1)) 0xFF) 16777216)
+             (* (bit-and (aget b (+ p 2)) 0xFF) 65536)
+             (* (bit-and (aget b (+ p 3)) 0xFF) 256)
+             (bit-and (aget b (+ p 4)) 0xFF))))
+      (if fast-br
+        (buf/fastReadU40 fast-br)
+        (rawIn/read-int40! raw-in))))
+
+  (fastReadU48- [_this]
+    (if fast-backing
+      (let [p fast-pos
+            np (+ p 6)]
+        (when (> np fast-end) (throw (ex-info "EOF" {})))
+        (set! fast-pos np)
+        (let [^bytes b fast-backing]
+          (+ (* (bit-and (aget b p) 0xFF) 1099511627776)
+             (* (bit-and (aget b (+ p 1)) 0xFF) 4294967296)
+             (* (bit-and (aget b (+ p 2)) 0xFF) 16777216)
+             (* (bit-and (aget b (+ p 3)) 0xFF) 65536)
+             (* (bit-and (aget b (+ p 4)) 0xFF) 256)
+             (bit-and (aget b (+ p 5)) 0xFF))))
+      (if fast-br
+        (buf/fastReadU48 fast-br)
+        (rawIn/read-int48! raw-in))))
+
+  (fastReadI64- [_this]
+    (if fast-backing
+      (let [p fast-pos
+            np (+ p 8)]
+        (when (> np fast-end) (throw (ex-info "EOF" {})))
+        (set! fast-pos np)
+        (let [^ByteBuffer buf (or fast-bb (let [nb (ByteBuffer/wrap fast-backing)]
+                                            (set! fast-bb nb)
+                                            nb))]
+          (.getLong buf p)))
+      (if fast-br
+        (buf/fastReadI64 fast-br)
+        (rawIn/read-int64! raw-in))))
+
+  (fastReadDouble- [_this]
+    (if fast-backing
+      (let [p fast-pos
+            np (+ p 8)]
+        (when (> np fast-end) (throw (ex-info "EOF" {})))
+        (set! fast-pos np)
+        (let [^ByteBuffer buf (or fast-bb (let [nb (ByteBuffer/wrap fast-backing)]
+                                            (set! fast-bb nb)
+                                            nb))]
+          (.getDouble buf p)))
+      (if fast-br
+        (buf/fastReadDouble fast-br)
+        (rawIn/read-double! raw-in))))
+
+  (fastReadBytes- [_this length]
+    (if fast-backing
+      (let [p fast-pos
+            np (+ p length)]
+        (when (> np fast-end) (throw (ex-info "EOF" {})))
+        (set! fast-pos np)
+        (java.util.Arrays/copyOfRange fast-backing p np))
+      (if fast-br
+        (buf/fastReadBytes fast-br length)
+        (rawIn/read-fully! raw-in length))))
+
+  (fastReadUtf8- [_this length]
+    (if fast-backing
+      (let [p fast-pos
+            np (+ p length)]
+        (when (> np fast-end) (throw (ex-info "EOF" {})))
+        (set! fast-pos np)
+        (decode-utf8-slice fast-backing p length))
+      (if fast-br
+        (buf/fastReadUtf8 fast-br length)
+        (rawIn/read-utf8! raw-in length))))
+
+  (fastPcacheGet- [_this index]
+    (if (< index pcache-len)
+      (let [^objects arr pcache-arr
+            o (aget arr index)]
+        (if (identical? o UNDER_CONSTRUCTION)
+          (throw (ex-info "Unable to resolve circular reference in cache" {}))
+          o))
+      (throw (ex-info (str "Requested object beyond end of cache at " index) {}))))
+
+  (fastReadAndCachePriority- [this]
+    (let [n pcache-len
+          ^objects arr (or pcache-arr
+                           (let [a (object-array 32)]
+                             (set! pcache-arr a)
+                             a))
+          ^objects arr (if (== n (alength arr))
+                         (let [bigger (object-array (* 2 n))]
+                           (System/arraycopy arr 0 bigger 0 n)
+                           (set! pcache-arr bigger)
+                           bigger)
+                         arr)]
+      (aset arr n UNDER_CONSTRUCTION)
+      (set! pcache-len (inc n))
+      (if fast-backing
+        (let [p fast-pos]
+          (when (>= p fast-end) (throw (ex-info "EOF" {})))
+          (let [^bytes b fast-backing
+                sb (aget b p)]
+            (cond
+              (and (>= sb -38) (< sb -30)) ; 0xDA..0xE1 packed string 0..7
+              (let [slen (+ sb 38)
+                    start (inc p)
+                    np (+ start slen)]
+                (when (> np fast-end) (throw (ex-info "EOF" {})))
+                (set! fast-pos np)
+                (let [o (decode-utf8-slice b start slen)]
+                  (aset arr n o)
+                  o))
+
+              (== sb -29) ; 0xE3 codes/STRING
+              (let [lp (inc p)]
+                (when (>= lp fast-end) (throw (ex-info "EOF" {})))
+                (let [lb (aget b lp)]
+                  (if (>= lb 0) ; 0..63 (note: lb <= 63 for packed 1-byte count; >63 is 2-byte packed int!)
+                    (if (<= lb 63)
+                      (let [start (+ lp 1)
+                            np (+ start lb)]
+                        (when (> np fast-end) (throw (ex-info "EOF" {})))
+                        (set! fast-pos np)
+                        (let [o (decode-utf8-slice b start lb)]
+                          (aset arr n o)
+                          o))
+                      (do
+                        (set! fast-pos (inc lp))
+                        (let [slen (internalReadInt this lb)
+                              o (fastReadUtf8- this slen)]
+                          (aset arr n o)
+                          o)))
+                    (do
+                      (set! fast-pos (inc lp))
+                      (let [slen (internalReadInt this (bit-and lb 0xFF))
+                            o (fastReadUtf8- this slen)]
+                        (aset arr n o)
+                        o)))))
+
+              :else
+              (do
+                (set! fast-pos (inc p))
+                (let [o (fastReadCode- this (bit-and sb 0xFF))
+                      ^objects live-arr pcache-arr]
+                  (aset live-arr n o)
+                  o)))))
+        (let [code (fastReadU8- this)
+              o (cond
+                  (and (>= code codes/STRING_PACKED_LENGTH_START)
+                       (< code codes/STRING_PACKED_LENGTH_END))
+                  (fastReadUtf8- this (- code codes/STRING_PACKED_LENGTH_START))
+
+                  (== code codes/STRING)
+                  (fastReadUtf8- this (read-count! this))
+
+                  :else
+                  (fastReadCode- this code))
+              ^objects live-arr pcache-arr]
+          (aset live-arr n o)
+          o))))
+
+  (fastReadKeyword- [this]
+    (if fast-backing
+      (let [p fast-pos]
+        (when (>= p fast-end) (throw (ex-info "EOF" {})))
+        (let [^bytes b fast-backing
+              sb1 (aget b p)]
+          (cond
+            (== sb1 -9) ; 0xF7 codes/NULL
+            (let [p2 (inc p)]
+              (when (>= p2 fast-end) (throw (ex-info "EOF" {})))
+              (let [sb2 (aget b p2)]
+                (cond
+                  (== sb2 -51) ; 0xCD PUT_PRIORITY_CACHE
+                  (do
+                    (set! fast-pos (+ p 2))
+                    (keyword nil (fastReadAndCachePriority- this)))
+
+                  (and (>= sb2 -128) (< sb2 -96)) ; 0x80..0x9F packed priority cache
+                  (let [name-slot (+ sb2 128)]
+                    (set! fast-pos (+ p 2))
+                    (let [^ints nidx kw-ns-idx]
+                      (if (and nidx (== (aget nidx name-slot) -1))
+                        (aget ^objects kw-arr name-slot)
+                        (let [name-str (fastPcacheGet- this name-slot)
+                              kw (keyword nil name-str)]
+                          (when (string? name-str)
+                            (let [^ints ni (or nidx
+                                               (let [^ints a (int-array 32)]
+                                                 (dotimes [i 32] (aset a i -2))
+                                                 (set! kw-ns-idx a)
+                                                 (set! kw-arr (object-array 32))
+                                                 a))
+                                  ^objects ka kw-arr]
+                              (aset ni name-slot -1)
+                              (aset ka name-slot kw)))
+                          kw))))
+
+                  :else
+                  (do
+                    (set! fast-pos (+ p 2))
+                    (keyword nil (fastReadCode- this (bit-and sb2 0xFF)))))))
+
+            (and (>= sb1 -128) (< sb1 -96)) ; 0x80..0x9F packed priority cache ns
+            (let [ns-slot (+ sb1 128)
+                  p2 (inc p)]
+              (when (>= p2 fast-end) (throw (ex-info "EOF" {})))
+              (let [sb2 (aget b p2)]
+                (cond
+                  (and (>= sb2 -128) (< sb2 -96)) ; 0x80..0x9F packed priority cache name
+                  (let [name-slot (+ sb2 128)]
+                    (set! fast-pos (+ p 2))
+                    (let [^ints nidx kw-ns-idx]
+                      (if (and nidx (== (aget nidx name-slot) ns-slot))
+                        (aget ^objects kw-arr name-slot)
+                        (let [ns-str (fastPcacheGet- this ns-slot)
+                              name-str (fastPcacheGet- this name-slot)
+                              kw (keyword ns-str name-str)]
+                          (when (and (or (nil? ns-str) (string? ns-str)) (string? name-str))
+                            (let [^ints ni (or nidx
+                                               (let [^ints a (int-array 32)]
+                                                 (dotimes [i 32] (aset a i -2))
+                                                 (set! kw-ns-idx a)
+                                                 (set! kw-arr (object-array 32))
+                                                 a))
+                                  ^objects ka kw-arr]
+                              (aset ni name-slot ns-slot)
+                              (aset ka name-slot kw)))
+                          kw))))
+
+                  (== sb2 -51) ; 0xCD PUT_PRIORITY_CACHE
+                  (do
+                    (set! fast-pos (+ p 2))
+                    (let [ns-str (fastPcacheGet- this ns-slot)
+                          name-str (fastReadAndCachePriority- this)]
+                      (keyword ns-str name-str)))
+
+                  :else
+                  (do
+                    (set! fast-pos (+ p 2))
+                    (let [ns-str (fastPcacheGet- this ns-slot)
+                          name-str (fastReadCode- this (bit-and sb2 0xFF))]
+                      (keyword ns-str name-str))))))
+
+            (== sb1 -51) ; 0xCD PUT_PRIORITY_CACHE
+            (do
+              (set! fast-pos (inc p))
+              (let [ns-str (fastReadAndCachePriority- this)
+                    p2 fast-pos]
+                (when (>= p2 fast-end) (throw (ex-info "EOF" {})))
+                (let [sb2 (aget b p2)]
+                  (set! fast-pos (inc p2))
+                  (if (== sb2 -51)
+                    (keyword ns-str (fastReadAndCachePriority- this))
+                    (keyword ns-str (fastReadCode- this (bit-and sb2 0xFF)))))))
+
+            :else
+            (do
+              (set! fast-pos (inc p))
+              (let [ns-str (fastReadCode- this (bit-and sb1 0xFF))
+                    name-str (fastReadObj- this)]
+                (keyword ns-str name-str))))))
+      ;; fallback path (checksum or non-bytes input)
+      (let [c1 (fastReadU8- this)]
+        (cond
+          (== c1 codes/NULL)
+          (let [c2 (fastReadU8- this)]
+            (cond
+              (== c2 codes/PUT_PRIORITY_CACHE)
+              (keyword nil (fastReadAndCachePriority- this))
+
+              (and (>= c2 codes/PRIORITY_CACHE_PACKED_START)
+                   (< c2 codes/PRIORITY_CACHE_PACKED_END))
+              (let [name-slot (- c2 codes/PRIORITY_CACHE_PACKED_START)
+                    ^ints nidx kw-ns-idx]
+                (if (and nidx (== (aget nidx name-slot) -1))
+                  (aget ^objects kw-arr name-slot)
+                  (let [name-str (fastPcacheGet- this name-slot)
+                        kw (keyword nil name-str)]
+                    (when (string? name-str)
+                      (let [^ints ni (or nidx
+                                         (let [^ints a (int-array 32)]
+                                           (dotimes [i 32] (aset a i -2))
+                                           (set! kw-ns-idx a)
+                                           (set! kw-arr (object-array 32))
+                                           a))
+                            ^objects ka kw-arr]
+                        (aset ni name-slot -1)
+                        (aset ka name-slot kw)))
+                    kw)))
+
+              :else
+              (keyword nil (fastReadCode- this c2))))
+
+          (and (>= c1 codes/PRIORITY_CACHE_PACKED_START)
+               (< c1 codes/PRIORITY_CACHE_PACKED_END))
+          (let [ns-slot (- c1 codes/PRIORITY_CACHE_PACKED_START)
+                c2 (fastReadU8- this)]
+            (cond
+              (and (>= c2 codes/PRIORITY_CACHE_PACKED_START)
+                   (< c2 codes/PRIORITY_CACHE_PACKED_END))
+              (let [name-slot (- c2 codes/PRIORITY_CACHE_PACKED_START)
+                    ^ints nidx kw-ns-idx]
+                (if (and nidx (== (aget nidx name-slot) ns-slot))
+                  (aget ^objects kw-arr name-slot)
+                  (let [ns-str (fastPcacheGet- this ns-slot)
+                        name-str (fastPcacheGet- this name-slot)
+                        kw (keyword ns-str name-str)]
+                    (when (and (or (nil? ns-str) (string? ns-str)) (string? name-str))
+                      (let [^ints ni (or nidx
+                                         (let [^ints a (int-array 32)]
+                                           (dotimes [i 32] (aset a i -2))
+                                           (set! kw-ns-idx a)
+                                           (set! kw-arr (object-array 32))
+                                           a))
+                            ^objects ka kw-arr]
+                        (aset ni name-slot ns-slot)
+                        (aset ka name-slot kw)))
+                    kw)))
+
+              (== c2 codes/PUT_PRIORITY_CACHE)
+              (let [ns-str (fastPcacheGet- this ns-slot)
+                    name-str (fastReadAndCachePriority- this)]
+                (keyword ns-str name-str))
+
+              :else
+              (let [ns-str (fastPcacheGet- this ns-slot)
+                    name-str (fastReadCode- this c2)]
+                (keyword ns-str name-str))))
+
+          (== c1 codes/PUT_PRIORITY_CACHE)
+          (let [ns-str (fastReadAndCachePriority- this)
+                c2 (fastReadU8- this)
+                name-str (if (== c2 codes/PUT_PRIORITY_CACHE)
+                           (fastReadAndCachePriority- this)
+                           (fastReadCode- this c2))]
+            (keyword ns-str name-str))
+
+          :else
+          (let [ns-str (fastReadCode- this c1)
+                name-str (fastReadObj- this)]
+            (keyword ns-str name-str))))))
+
+  (fastReadUuid- [this]
+    (if fast-backing
+      (let [p fast-pos
+            np (+ p 18)]
+        (if (<= np fast-end)
+          (let [^bytes b fast-backing]
+            (if (and (== (aget b p) -39) ; 0xD9 codes/BYTES
+                     (== (aget b (+ p 1)) 16))
+              (let [^ByteBuffer buf (or fast-bb (let [nb (ByteBuffer/wrap fast-backing)]
+                                                  (set! fast-bb nb)
+                                                  nb))]
+                (set! fast-pos np)
+                (java.util.UUID. (.getLong buf (+ p 2)) (.getLong buf (+ p 10))))
+              (let [code (fastReadU8- this)]
+                (if (== code codes/BYTES)
+                  (let [len (read-count! this)]
+                    (if (== len 16)
+                      (let [msb (fastReadI64- this)
+                            lsb (fastReadI64- this)]
+                        (java.util.UUID. msb lsb))
+                      (throw (ex-info (str "invalid UUID buffer size:" len) {}))))
+                  (let [^bytes bytes (fastReadCode- this code)]
+                    (when-not (== (alength bytes) 16)
+                      (throw (ex-info (str "invalid UUID buffer size:" (alength bytes)) {})))
+                    (java.util.UUID. (bytes->long bytes 0) (bytes->long bytes 8)))))))
+          (let [code (fastReadU8- this)]
+            (if (== code codes/BYTES)
+              (let [len (read-count! this)]
+                (if (== len 16)
+                  (let [msb (fastReadI64- this)
+                        lsb (fastReadI64- this)]
+                    (java.util.UUID. msb lsb))
+                  (throw (ex-info (str "invalid UUID buffer size:" len) {}))))
+              (let [^bytes bytes (fastReadCode- this code)]
+                (when-not (== (alength bytes) 16)
+                  (throw (ex-info (str "invalid UUID buffer size:" (alength bytes)) {})))
+                (java.util.UUID. (bytes->long bytes 0) (bytes->long bytes 8)))))))
+      (if fast-br
+        (or (buf/fastReadUuid fast-br)
+            (let [code (buf/fastReadU8 fast-br)]
+              (if (== code codes/BYTES)
+                (let [len (read-count! this)]
+                  (if (== len 16)
+                    (let [msb (buf/fastReadI64 fast-br)
+                          lsb (buf/fastReadI64 fast-br)]
+                      (java.util.UUID. msb lsb))
+                    (throw (ex-info (str "invalid UUID buffer size:" len) {}))))
+                (let [^bytes bytes (fastReadCode- this code)]
+                  (when-not (== (alength bytes) 16)
+                    (throw (ex-info (str "invalid UUID buffer size:" (alength bytes)) {})))
+                  (java.util.UUID. (bytes->long bytes 0) (bytes->long bytes 8))))))
+        (let [code (rawIn/read-byte! raw-in)]
+          (if (== code codes/BYTES)
+            (let [len (read-count! this)]
+              (if (== len 16)
+                (let [msb (rawIn/read-int64! raw-in)
+                      lsb (rawIn/read-int64! raw-in)]
+                  (java.util.UUID. msb lsb))
+                (throw (ex-info (str "invalid UUID buffer size:" len) {}))))
+            (let [^bytes bytes (fastReadCode- this code)]
+              (when-not (== (alength bytes) 16)
+                (throw (ex-info (str "invalid UUID buffer size:" (alength bytes)) {})))
+              (java.util.UUID. (bytes->long bytes 0) (bytes->long bytes 8))))))))
+
+  (fastReadList- [this length]
+    (if (and fast-backing (pos? length))
+      (let [^bytes b fast-backing
+            e fast-end]
+        (loop [i 0 p fast-pos v (transient [])]
+          (if (< i length)
+            (do
+              (when (>= p e)
+                (set! fast-pos p)
+                (throw (ex-info "EOF" {})))
+              (let [sb (aget b p)]
+                (cond
+                  (== sb -6) ; 0xFA codes/DOUBLE
+                  (let [np (+ p 9)]
+                    (when (> np e)
+                      (set! fast-pos p)
+                      (throw (ex-info "EOF" {})))
+                    (let [^ByteBuffer buf (or fast-bb (let [nb (ByteBuffer/wrap b)]
+                                                        (set! fast-bb nb)
+                                                        nb))]
+                      (recur (inc i) np (conj! v (.getDouble buf (+ p 1))))))
+
+                  (== sb -5) ; 0xFB DOUBLE_0
+                  (recur (inc i) (inc p) (conj! v 0.0))
+
+                  (== sb -4) ; 0xFC DOUBLE_1
+                  (recur (inc i) (inc p) (conj! v 1.0))
+
+                  (and (>= sb 0) (<= sb 63)) ; 1-byte packed int
+                  (recur (inc i) (inc p) (conj! v sb))
+
+                  (and default-core? (== sb -54)) ; 0xCA codes/KEY
+                  (do
+                    (set! fast-pos (inc p))
+                    (let [kw (fastReadKeyword- this)]
+                      (recur (inc i) fast-pos (conj! v kw))))
+
+                  :else
+                  (do
+                    (set! fast-pos (inc p))
+                    (let [item (fastReadCode- this (bit-and sb 0xFF))]
+                      (recur (inc i) fast-pos (conj! v item)))))))
+            (do
+              (set! fast-pos p)
+              (persistent! v)))))
+      (loop [i 0 v (transient [])]
+        (if (< i length)
+          (recur (inc i) (conj! v (fastReadObj- this)))
+          (persistent! v)))))
+
+  (fastReadMapEntries- [this len]
+    (let [pairs (quot len 2)]
+      (if (zero? pairs)
+        {}
+        (let [init (if (< len array-map-cutoff)
+                     (transient {})
+                     (transient clojure.lang.PersistentHashMap/EMPTY))]
+          (if (and fast-backing default-core? (not *keywordize-keys*))
+            (let [^bytes b fast-backing
+                  e fast-end]
+              (loop [i 0 m init]
+                (if (< i pairs)
+                  (let [p fast-pos]
+                    (when (>= p e) (throw (ex-info "EOF" {})))
+                    (let [ksb (aget b p)
+                          k (if (== ksb -54) ; 0xCA codes/KEY
+                              (do (set! fast-pos (inc p))
+                                  (fastReadKeyword- this))
+                              (do (set! fast-pos (inc p))
+                                  (fastReadCode- this (bit-and ksb 0xFF))))
+                          vp fast-pos]
+                      (when (>= vp e) (throw (ex-info "EOF" {})))
+                      (let [vsb (aget b vp)
+                            v (cond
+                                (and (>= vsb 0) (<= vsb 63))
+                                (do (set! fast-pos (inc vp)) vsb)
+
+                                (== vsb -6) ; 0xFA codes/DOUBLE
+                                (let [np (+ vp 9)]
+                                  (when (> np e) (throw (ex-info "EOF" {})))
+                                  (set! fast-pos np)
+                                  (let [^ByteBuffer buf (or fast-bb (let [nb (ByteBuffer/wrap b)]
+                                                                      (set! fast-bb nb)
+                                                                      nb))]
+                                    (.getDouble buf (+ vp 1))))
+
+                                (== vsb -5) (do (set! fast-pos (inc vp)) 0.0)
+                                (== vsb -4) (do (set! fast-pos (inc vp)) 1.0)
+                                (== vsb -9) (do (set! fast-pos (inc vp)) nil)
+                                (== vsb -11) (do (set! fast-pos (inc vp)) true)
+                                (== vsb -10) (do (set! fast-pos (inc vp)) false)
+
+                                (and (>= vsb -38) (< vsb -30)) ; packed short string 0..7
+                                (let [slen (+ vsb 38)
+                                      start (inc vp)
+                                      np (+ start slen)]
+                                  (when (> np e) (throw (ex-info "EOF" {})))
+                                  (set! fast-pos np)
+                                  (decode-utf8-slice b start slen))
+
+                                (== vsb -54) ; 0xCA KEY
+                                (do (set! fast-pos (inc vp))
+                                    (fastReadKeyword- this))
+
+                                (== vsb -61) ; 0xC3 _UUID
+                                (do (set! fast-pos (inc vp))
+                                    (fastReadUuid- this))
+
+                                :else
+                                (do (set! fast-pos (inc vp))
+                                    (fastReadCode- this (bit-and vsb 0xFF))))]
+                        (recur (inc i) (assoc! m k v)))))
+                  (persistent! m))))
+            (if-not *keywordize-keys*
+              (loop [i 0 m init]
+                (if (< i pairs)
+                  (let [k (fastReadObj- this)
+                        v (fastReadObj- this)]
+                    (recur (inc i) (assoc! m k v)))
+                  (persistent! m)))
+              (loop [i 0 m init]
+                (if (< i pairs)
+                  (let [k (fastReadObj- this)
+                        k (if (string? k) (keyword k) k)
+                        v (fastReadObj- this)]
+                    (recur (inc i) (assoc! m k v)))
+                  (persistent! m)))))))))
+
+  (fastReadDoubleArr- [this length]
+    (if fast-backing
+      (let [^doubles out (double-array length)]
+        (when (pos? length)
+          (let [^bytes b fast-backing
+                ^ByteBuffer buf (or fast-bb (let [nb (ByteBuffer/wrap b)]
+                                              (set! fast-bb nb)
+                                              nb))
+                e fast-end]
+            (loop [i 0 p fast-pos]
+              (if (< i length)
+                (do
+                  (when (>= p e)
+                    (set! fast-pos p)
+                    (throw (ex-info "EOF" {})))
+                  (let [code (aget b p)]
+                    (cond
+                      (== code -6) ; 0xFA codes/DOUBLE
+                      (let [np (+ p 9)]
+                        (when (> np e)
+                          (set! fast-pos p)
+                          (throw (ex-info "EOF" {})))
+                        (aset out i (.getDouble buf (+ p 1)))
+                        (recur (inc i) np))
+
+                      (== code -5) ; 0xFB DOUBLE_0
+                      (do (aset out i 0.0)
+                          (recur (inc i) (inc p)))
+
+                      (== code -4) ; 0xFC DOUBLE_1
+                      (do (aset out i 1.0)
+                          (recur (inc i) (inc p)))
+
+                      :else
+                      (do
+                        (set! fast-pos (inc p))
+                        (aset out i (double (internalReadDouble this (bit-and code 0xFF))))
+                        (recur (inc i) fast-pos)))))
+                (set! fast-pos p)))))
+        out)
+      (if fast-br
+        (buf/fastReadDoubleArray fast-br length (fn [code] (internalReadDouble this code)))
+        (let [^doubles arr (double-array length)]
+          (dotimes [i length] (aset arr i (double (internalReadDouble this (fastReadU8- this)))))
+          arr))))
+
+  (fastReadObj- [this]
+    (if fast-backing
+      (let [p fast-pos]
+        (when (>= p fast-end) (throw (ex-info "EOF" {})))
+        (let [^bytes b fast-backing
+              sb (aget b p)]
+          (set! fast-pos (inc p))
+          (if (and (>= sb 0) (<= sb 63))
+            sb
+            (fastReadCode- this (bit-and sb 0xFF)))))
+      (fastReadCode- this (fastReadU8- this))))
+
+  (fastReadCode- [this code]
+    (if (< code 0x80)
+      ;; packed 1..7-byte integers (0x00..0x7F)
+      (if (<= code 0x3F)
+        code
+        (internalReadInt this code))
+      (if (< code 0xA0)
+        ;; packed priority cache (0x80..0x9F)
+        (fastPcacheGet- this (- code codes/PRIORITY_CACHE_PACKED_START))
+        (if (< code 0xD0)
+          (if (< code 0xC0)
+            ;; 0xA0..0xBF: struct cache packed, typed arrays, UTF8
+            (cond
+              (< code codes/STRUCT_CACHE_PACKED_END)
+              (let [^StructType st (obj-cache-get! (struct-cache! this) (- code codes/STRUCT_CACHE_PACKED_START))]
+                (handle-struct! this (.-tag st) (.-fields st)))
+
+              (== code codes/DOUBLE_ARRAY) (handle-struct! this "double[]" 2)
+              (== code codes/LONG_ARRAY) (handle-struct! this "long[]" 2)
+              (== code codes/INT_ARRAY) (handle-struct! this "int[]" 2)
+              (== code codes/FLOAT_ARRAY) (handle-struct! this "float[]" 2)
+              (== code codes/BOOLEAN_ARRAY) (handle-struct! this "boolean[]" 2)
+              (== code codes/OBJECT_ARRAY) (handle-struct! this "Object[]" 2)
+              (== code codes/UTF8) (readUTF8 this)
+
+              :else
+              (throw (ex-info (str "unmatched code: " code) {:code code})))
+            ;; 0xC0..0xCF: core struct tags & priority cache ops
+            (cond
+              (== code codes/KEY)
+              (if default-core? (fastReadKeyword- this) (handle-struct! this "key" 2))
+
+              (== code codes/PUT_PRIORITY_CACHE)
+              (fastReadAndCachePriority- this)
+
+              (== code codes/MAP)
+              (if default-core? (read-map! this) (handle-struct! this "map" 1))
+
+              (== code codes/_UUID)
+              (if default-core? (fastReadUuid- this) (handle-struct! this "uuid" 2))
+
+              (== code codes/INST)
+              (if default-core? (read-inst! this) (handle-struct! this "inst" 1))
+
+              (== code codes/SET)
+              (if default-core? (read-set! this) (handle-struct! this "set" 1))
+
+              (== code codes/SYM)
+              (if default-core? (read-symbol! this) (handle-struct! this "sym" 2))
+
+              (== code codes/GET_PRIORITY_CACHE)
+              (fastPcacheGet- this (read-count! this))
+
+              (== code codes/FOOTER)
+              (do
+                (when fast-backing
+                  (set! (.-pos ^fress.impl.buffer.BufferReader fast-br) fast-pos))
+                (let [calculated-length (dec (rawIn/bytes-read raw-in))
+                      magic (+ (* codes/FOOTER 16777216) (fastReadU24- this))]
+                  (validateFooter this calculated-length magic)
+                  (fastReadObj- this)))
+
+              (== code codes/REGEX) (handle-struct! this "regex" 1)
+              (== code codes/URI) (handle-struct! this "uri" 1)
+              (== code codes/BIGINT) (handle-struct! this "bigint" 1)
+              (== code codes/BIGDEC) (handle-struct! this "bigdec" 2)
+              (== code codes/ERROR) (fastReadObj- this)
+
+              :else
+              (throw (ex-info (str "unmatched code: " code) {:code code}))))
+          (if (< code 0xF0)
+            ;; 0xD0..0xEF: strings, lists, bytes, structtype
+            (cond
+              (and (>= code codes/STRING_PACKED_LENGTH_START) (< code codes/STRING_PACKED_LENGTH_END))
+              (fastReadUtf8- this (- code codes/STRING_PACKED_LENGTH_START))
+
+              (== code codes/STRING)
+              (fastReadUtf8- this (read-count! this))
+
+              (and (>= code codes/LIST_PACKED_LENGTH_START) (< code codes/LIST_PACKED_LENGTH_END))
+              (fastReadList- this (- code codes/LIST_PACKED_LENGTH_START))
+
+              (== code codes/LIST)
+              (fastReadList- this (read-count! this))
+
+              (< code codes/BYTES_PACKED_LENGTH_END)
+              (fastReadBytes- this (- code codes/BYTES_PACKED_LENGTH_START))
+
+              (== code codes/BYTES)
+              (fastReadBytes- this (read-count! this))
+
+              (== code codes/STRUCTTYPE)
+              (let [tag (fastReadObj- this)
+                    n-fields (read-count! this)]
+                (obj-cache-add! (struct-cache! this) (StructType. tag n-fields))
+                (handle-struct! this tag n-fields))
+
+              (== code codes/BYTES_CHUNK)
+              (internalReadChunkedBytes this)
+
+              (== code codes/STRING_CHUNK)
+              (internalReadChunkedString this (read-count! this))
+
+              (== code codes/BEGIN_CLOSED_LIST)
+              (let [handler (getHandler- this "list")]
+                (handler (readClosedList this)))
+
+              (== code codes/BEGIN_OPEN_LIST)
+              (let [handler (getHandler- this "list")]
+                (handler (readOpenList this)))
+
+              :else
+              (throw (ex-info (str "unmatched code: " code) {:code code})))
+            ;; 0xF0..0xFF: primitives, struct, reset
+            (cond
+              (== code codes/DOUBLE) (fastReadDouble- this)
+              (== code codes/NULL) nil
+              (== code codes/TRUE) true
+              (== code codes/FALSE) false
+              (== code codes/INT) (fastReadI64- this)
+              (== code codes/DOUBLE_0) 0.0
+              (== code codes/DOUBLE_1) 1.0
+              (== code 0xFF) -1
+              (== code codes/FLOAT) (read-float-raw! this)
+
+              (== code codes/STRUCT)
+              (let [^StructType st (obj-cache-get! (struct-cache! this) (read-count! this))]
+                (handle-struct! this (.-tag st) (.-fields st)))
+
+              (== code codes/RESET_CACHES)
+              (do (resetCaches this) (fastReadObj- this))
+
+              :else
+              (throw (ex-info (str "unmatched code: " code) {:code code}))))))))
+
   IFressianReader
-  (readNextCode [this] (read-byte! this))
+  (readNextCode [this] (fastReadU8- this))
   (readInt [this] (read-int! this))
   (readInt32 [this] (read-count! this))
   (readCount- [this] (read-count! this))
-  (read- [this code] (internalRead this code))
-  (readObject [this] (read-object! this))
+  (read- [this code] (fastReadCode- this code))
+  (readObject [this] (fastReadObj- this))
   (readFloat [this]
-    (let [code (read-byte! this)]
+    (let [code (fastReadU8- this)]
       (if (== code codes/FLOAT)
         (read-float-raw! this)
-        (let [o (internalRead this code)]
-          (if (number? o) o (util/expected "float" code (rawIn/bytes-read raw-in) o))))))
-  (readDouble [this] (internalReadDouble this (read-byte! this)))
+        (let [o (fastReadCode- this code)]
+          (if (number? o)
+            o
+            (do (fastSyncPos- this)
+                (util/expected "float" code (rawIn/bytes-read raw-in) o)))))))
+  (readDouble [this] (internalReadDouble this (fastReadU8- this)))
   (readBoolean [this]
-    (let [code (read-byte! this)]
+    (let [code (fastReadU8- this)]
       (cond
         (== code codes/TRUE) true
         (== code codes/FALSE) false
         :else
-        (let [o (internalRead this code)]
-          (if (boolean? o) o (util/expected "boolean" code (rawIn/bytes-read raw-in) o))))))
+        (let [o (fastReadCode- this code)]
+          (if (boolean? o)
+            o
+            (do (fastSyncPos- this)
+                (util/expected "boolean" code (rawIn/bytes-read raw-in) o)))))))
 
   (getStructCache- [this] (struct-cache! this))
   (getPriorityCache- [this] this)
-  (resetCaches [this]
+  (resetCaches [_this]
     (when (pos? pcache-len)
       (let [^objects a pcache-arr]
         (dotimes [i pcache-len] (aset a i nil)))
-      (set! (.-pcache-len this) 0))
+      (set! pcache-len 0))
     (when structCache
       (let [^ObjCache sc structCache
             n (.-len sc)
             ^objects a (.-arr sc)]
         (dotimes [i n] (aset a i nil))
         (set! (.-len sc) 0)))
-    (when kwCache
-      (set! (.-kwCache this) nil)))
+    (when kw-ns-idx
+      (set! kw-ns-idx nil)
+      (set! kw-arr nil)))
   (getHandler- [_this tag]
     (let [handler (get handlers-map tag)]
       (if (nil? handler)
@@ -139,23 +982,29 @@
   (readObjects- [this length] (read-objects-array! this length))
   (readClosedList [this]
     (loop [objects (transient [])]
-      (let [code (read-byte! this)]
+      (let [code (fastReadU8- this)]
         (if (== code codes/END_COLLECTION)
           (persistent! objects)
-          (recur (conj! objects (internalRead this code)))))))
+          (recur (conj! objects (fastReadCode- this code)))))))
   (readOpenList [this]
     (loop [objects (transient [])]
-      (let [code (try (read-byte! this) (catch Exception _ codes/END_COLLECTION))]
+      (let [code (try (fastReadU8- this) (catch Exception _ codes/END_COLLECTION))]
         (if (== code codes/END_COLLECTION)
           (persistent! objects)
-          (recur (conj! objects (internalRead this code)))))))
+          (recur (conj! objects (fastReadCode- this code)))))))
   (readAndCacheObject- [this cache] (read-and-cache-obj! this cache))
   (lookupCache [this cache index] (lookup-cache-obj! this cache index))
   (validateFooter [this]
+    (when fast-backing
+      (set! (.-pos ^fress.impl.buffer.BufferReader fast-br) fast-pos))
     (let [calculated-length (rawIn/bytes-read raw-in)
           magic-from-stream (rawIn/read-int32! raw-in)]
+      (when fast-backing
+        (set! fast-pos (.-pos ^fress.impl.buffer.BufferReader fast-br)))
       (validateFooter this calculated-length magic-from-stream)))
   (validateFooter [this calculated-length magic-from-stream]
+    (when fast-backing
+      (set! (.-pos ^fress.impl.buffer.BufferReader fast-br) fast-pos))
     (if-not (== magic-from-stream codes/FOOTER_MAGIC)
       (throw (ex-info (str "Invalid footer magic, expected " codes/FOOTER_MAGIC " got " magic-from-stream) {}))
       (let [length-from-stream (rawIn/read-int32! raw-in)]
@@ -163,73 +1012,25 @@
           (throw (ex-info (str "Invalid footer length, expected " calculated-length " got " length-from-stream) {}))
           (do
             (rawIn/validate-checksum! raw-in)
+            (when fast-backing
+              (set! fast-pos (.-pos ^fress.impl.buffer.BufferReader fast-br)))
             (resetCaches this)))))))
 
-(defn- read-byte! [^FressianReader rdr]
-  (if-let [br (.-fast-br rdr)]
-    (buf/fastReadU8 br)
-    (rawIn/read-byte! (.-raw-in rdr))))
-
-(defn- read-int16! [^FressianReader rdr]
-  (if-let [br (.-fast-br rdr)]
-    (buf/fastReadU16 br)
-    (rawIn/read-int16! (.-raw-in rdr))))
-
-(defn- read-int24! [^FressianReader rdr]
-  (if-let [br (.-fast-br rdr)]
-    (buf/fastReadU24 br)
-    (rawIn/read-int24! (.-raw-in rdr))))
-
-(defn- read-int32! [^FressianReader rdr]
-  (if-let [br (.-fast-br rdr)]
-    (buf/fastReadU32 br)
-    (rawIn/read-int32! (.-raw-in rdr))))
-
-(defn- read-int40! [^FressianReader rdr]
-  (if-let [br (.-fast-br rdr)]
-    (buf/fastReadU40 br)
-    (rawIn/read-int40! (.-raw-in rdr))))
-
-(defn- read-int48! [^FressianReader rdr]
-  (if-let [br (.-fast-br rdr)]
-    (buf/fastReadU48 br)
-    (rawIn/read-int48! (.-raw-in rdr))))
-
-(defn- read-int64! [^FressianReader rdr]
-  (if-let [br (.-fast-br rdr)]
-    (buf/fastReadI64 br)
-    (rawIn/read-int64! (.-raw-in rdr))))
-
-(defn- read-double-raw! [^FressianReader rdr]
-  (if-let [br (.-fast-br rdr)]
-    (buf/fastReadDouble br)
-    (rawIn/read-double! (.-raw-in rdr))))
-
 (defn- read-float-raw! [^FressianReader rdr]
-  (if-let [br (.-fast-br rdr)]
-    (Float/intBitsToFloat (unchecked-int (buf/fastReadU32 br)))
+  (if (or (.-fast-backing rdr) (.-fast-br rdr))
+    (Float/intBitsToFloat (unchecked-int (fastReadU32- rdr)))
     (rawIn/read-float! (.-raw-in rdr))))
-
-(defn- read-fully! [^FressianReader rdr length]
-  (if-let [br (.-fast-br rdr)]
-    (buf/fastReadBytes br length)
-    (rawIn/read-fully! (.-raw-in rdr) length)))
-
-(defn- read-utf8! [^FressianReader rdr length]
-  (if-let [br (.-fast-br rdr)]
-    (buf/fastReadUtf8 br length)
-    (rawIn/read-utf8! (.-raw-in rdr) length)))
 
 (defn read-object!
   "Direct non-protocol readObject for FressianReader."
   [^FressianReader rdr]
-  (internalRead rdr (read-byte! rdr)))
+  (fastReadObj- rdr))
 
 (defn- read-int! [^FressianReader rdr]
-  (internalReadInt rdr (read-byte! rdr)))
+  (internalReadInt rdr (fastReadU8- rdr)))
 
 (defn- read-count! [^FressianReader rdr]
-  (let [code (read-byte! rdr)]
+  (let [code (fastReadU8- rdr)]
     (if (<= code 0x3F)
       code
       (let [i (internalReadInt rdr code)]
@@ -265,68 +1066,26 @@
         o))
     (throw (ex-info (str "Requested object beyond end of cache at " index) {}))))
 
-(defn- pcache-reserve! ^long [^FressianReader rdr]
-  (let [n (.-pcache-len rdr)
-        ^objects arr (or (.-pcache-arr rdr)
-                         (let [a (object-array 32)]
-                           (set! (.-pcache-arr rdr) a)
-                           a))
-        ^objects arr (if (== n (alength arr))
-                       (let [bigger (object-array (* 2 n))]
-                         (System/arraycopy arr 0 bigger 0 n)
-                         (set! (.-pcache-arr rdr) bigger)
-                         bigger)
-                       arr)]
-    (aset arr n UNDER_CONSTRUCTION)
-    (set! (.-pcache-len rdr) (inc n))
-    n))
-
-(defn- pcache-get! [^FressianReader rdr index]
-  (if (< index (.-pcache-len rdr))
-    (let [^objects arr (.-pcache-arr rdr)
-          o (aget arr index)]
-      (if (identical? o UNDER_CONSTRUCTION)
-        (throw (ex-info "Unable to resolve circular reference in cache" {}))
-        o))
-    (throw (ex-info (str "Requested object beyond end of cache at " index) {}))))
-
-(defn- read-and-cache-priority! [^FressianReader rdr]
-  (let [idx (pcache-reserve! rdr)
-        code (read-byte! rdr)
-        o (cond
-            (and (>= code codes/STRING_PACKED_LENGTH_START)
-                 (< code codes/STRING_PACKED_LENGTH_END))
-            (read-utf8! rdr (- code codes/STRING_PACKED_LENGTH_START))
-
-            (== code codes/STRING)
-            (read-utf8! rdr (read-count! rdr))
-
-            :else
-            (internalRead rdr code))
-        ^objects arr (.-pcache-arr rdr)]
-    (aset arr idx o)
-    o))
-
 (defn- read-and-cache-obj! [^FressianReader rdr cache]
   (if (identical? cache rdr)
-    (read-and-cache-priority! rdr)
+    (fastReadAndCachePriority- rdr)
     (let [^ObjCache c cache
           idx (obj-cache-add! c UNDER_CONSTRUCTION)
-          o (read-object! rdr)
+          o (fastReadObj- rdr)
           ^objects arr (.-arr c)]
       (aset arr idx o)
       o)))
 
 (defn- lookup-cache-obj! [^FressianReader rdr cache index]
   (if (identical? cache rdr)
-    (pcache-get! rdr index)
+    (fastPcacheGet- rdr index)
     (obj-cache-get! cache index)))
 
 (defn- read-objects-array! [^FressianReader rdr length]
   (let [^objects objects (object-array length)]
     (loop [i 0]
       (when (< i length)
-        (aset objects i (read-object! rdr))
+        (aset objects i (fastReadObj- rdr))
         (recur (inc i))))
     objects))
 
@@ -337,22 +1096,23 @@
       (handler rdr tag fields))))
 
 (defn internalReadString [rdr length]
-  (read-utf8! rdr length))
+  (fastReadUtf8- rdr length))
 
 (defn readUTF8
   [rdr]
-  (read-utf8! rdr (read-count! rdr)))
+  (fastReadUtf8- rdr (read-count! rdr)))
 
 (defn internalReadDouble [rdr code]
   (cond
-    (== code codes/DOUBLE) (read-double-raw! rdr)
+    (== code codes/DOUBLE) (fastReadDouble- rdr)
     (== code codes/DOUBLE_0) 0.0
     (== code codes/DOUBLE_1) 1.0
     :else
-    (let [o (internalRead rdr code)]
+    (let [o (fastReadCode- rdr code)]
       (if (number? o)
         o
-        (util/expected "double" code (rawIn/bytes-read (.-raw-in rdr)) o)))))
+        (do (fastSyncPos- rdr)
+            (util/expected "double" code (rawIn/bytes-read (.-raw-in rdr)) o))))))
 
 (defn internalReadInt
   [rdr code]
@@ -361,43 +1121,41 @@
     code
 
     (<= 0x40 code 0x5F)
-    (+ (* (- code codes/INT_PACKED_2_ZERO) 256) (read-byte! rdr))
+    (+ (* (- code codes/INT_PACKED_2_ZERO) 256) (fastReadU8- rdr))
 
     (<= 0x60 code 0x6F)
-    (+ (* (- code codes/INT_PACKED_3_ZERO) 65536) (read-int16! rdr))
+    (+ (* (- code codes/INT_PACKED_3_ZERO) 65536) (fastReadU16- rdr))
 
     (<= 0x70 code 0x73)
-    (+ (* (- code codes/INT_PACKED_4_ZERO) 16777216) (read-int24! rdr))
+    (+ (* (- code codes/INT_PACKED_4_ZERO) 16777216) (fastReadU24- rdr))
 
     (<= 0x74 code 0x77)
-    (+ (* (- code codes/INT_PACKED_5_ZERO) 4294967296) (read-int32! rdr))
+    (+ (* (- code codes/INT_PACKED_5_ZERO) 4294967296) (fastReadU32- rdr))
 
     (<= 0x78 code 0x7B)
-    (+ (* (- code codes/INT_PACKED_6_ZERO) 1099511627776) (read-int40! rdr))
+    (+ (* (- code codes/INT_PACKED_6_ZERO) 1099511627776) (fastReadU40- rdr))
 
     (<= 0x7C code 0x7F)
-    (+ (* (- code codes/INT_PACKED_7_ZERO) 281474976710656) (read-int48! rdr))
+    (+ (* (- code codes/INT_PACKED_7_ZERO) 281474976710656) (fastReadU48- rdr))
 
     (== code 0xFF) -1
 
     (== code codes/INT)
-    (read-int64! rdr)
+    (fastReadI64- rdr)
 
     :else
-    (let [o (internalRead rdr code)]
+    (let [o (fastReadCode- rdr code)]
       (if (number? o) o
-        (util/expected "i64" code (rawIn/bytes-read (.-raw-in rdr)) o)))))
+        (do (fastSyncPos- rdr)
+            (util/expected "i64" code (rawIn/bytes-read (.-raw-in rdr)) o))))))
 
 (defn internalReadList [rdr length]
-  (loop [i 0 v (transient [])]
-    (if (< i length)
-      (recur (inc i) (conj! v (read-object! rdr)))
-      (persistent! v))))
+  (fastReadList- rdr length))
 
 (defn internalReadBytes
   "called on codes/BYTES"
   [rdr length]
-  (read-fully! rdr length))
+  (fastReadBytes- rdr length))
 
 (defn internalReadChunkedBytes
   "called on codes/BYTES_CHUNK"
@@ -405,7 +1163,7 @@
   (loop [chunks [] code codes/BYTES_CHUNK]
     (if (== code codes/BYTES_CHUNK)
       (let [cnt (read-count! rdr)]
-        (recur (conj chunks (internalReadBytes rdr cnt)) (read-byte! rdr)))
+        (recur (conj chunks (internalReadBytes rdr cnt)) (fastReadU8- rdr)))
       (do
         (when-not (== code codes/BYTES)
           (throw (ex-info (str "conclusion of chunked bytes " code) {})))
@@ -420,162 +1178,36 @@
           result)))))
 
 (defn internalReadChunkedString [rdr length]
-  (let [sb (StringBuilder. ^String (read-utf8! rdr length))]
+  (let [sb (StringBuilder. ^String (fastReadUtf8- rdr length))]
     (loop []
-      (let [code (read-byte! rdr)]
+      (let [code (fastReadU8- rdr)]
         (cond
           (<= codes/STRING_PACKED_LENGTH_START code (+ codes/STRING_PACKED_LENGTH_START 7))
-          (.append sb ^String (read-utf8! rdr (- code codes/STRING_PACKED_LENGTH_START)))
+          (.append sb ^String (fastReadUtf8- rdr (- code codes/STRING_PACKED_LENGTH_START)))
 
           (== code codes/STRING)
-          (.append sb ^String (read-utf8! rdr (read-count! rdr)))
+          (.append sb ^String (fastReadUtf8- rdr (read-count! rdr)))
 
           (== code codes/STRING_CHUNK)
-          (do (.append sb ^String (read-utf8! rdr (read-count! rdr)))
+          (do (.append sb ^String (fastReadUtf8- rdr (read-count! rdr)))
               (recur))
 
           :else
-          (util/expected "chunked string" code (rawIn/bytes-read (.-raw-in rdr))))))
+          (do (fastSyncPos- rdr)
+              (util/expected "chunked string" code (rawIn/bytes-read (.-raw-in rdr)))))))
     (.toString sb)))
 
 (defn internalRead [^FressianReader rdr code]
-  (if (< code 0x80)
-    ;; packed 1..7-byte integers (0x00..0x7F)
-    (internalReadInt rdr code)
-    (if (< code 0xA0)
-      ;; packed priority cache (0x80..0x9F)
-      (pcache-get! rdr (- code codes/PRIORITY_CACHE_PACKED_START))
-      (if (< code 0xD0)
-        (if (< code 0xC0)
-          ;; 0xA0..0xBF: struct cache packed, typed arrays, UTF8
-          (cond
-            (< code codes/STRUCT_CACHE_PACKED_END)
-            (let [^StructType st (obj-cache-get! (struct-cache! rdr) (- code codes/STRUCT_CACHE_PACKED_START))]
-              (handle-struct! rdr (.-tag st) (.-fields st)))
-
-            (== code codes/DOUBLE_ARRAY) (handle-struct! rdr "double[]" 2)
-            (== code codes/LONG_ARRAY) (handle-struct! rdr "long[]" 2)
-            (== code codes/INT_ARRAY) (handle-struct! rdr "int[]" 2)
-            (== code codes/FLOAT_ARRAY) (handle-struct! rdr "float[]" 2)
-            (== code codes/BOOLEAN_ARRAY) (handle-struct! rdr "boolean[]" 2)
-            (== code codes/OBJECT_ARRAY) (handle-struct! rdr "Object[]" 2)
-            (== code codes/UTF8) (readUTF8 rdr)
-
-            :else
-            (throw (ex-info (str "unmatched code: " code) {:code code})))
-          ;; 0xC0..0xCF: core struct tags & priority cache ops
-          (cond
-            (== code codes/KEY)
-            (if (.-default-core? rdr) (read-keyword! rdr) (handle-struct! rdr "key" 2))
-
-            (== code codes/PUT_PRIORITY_CACHE)
-            (read-and-cache-priority! rdr)
-
-            (== code codes/MAP)
-            (if (.-default-core? rdr) (read-map! rdr) (handle-struct! rdr "map" 1))
-
-            (== code codes/_UUID)
-            (if (.-default-core? rdr) (read-uuid! rdr) (handle-struct! rdr "uuid" 2))
-
-            (== code codes/INST)
-            (if (.-default-core? rdr) (read-inst! rdr) (handle-struct! rdr "inst" 1))
-
-            (== code codes/SET)
-            (if (.-default-core? rdr) (read-set! rdr) (handle-struct! rdr "set" 1))
-
-            (== code codes/SYM)
-            (if (.-default-core? rdr) (read-symbol! rdr) (handle-struct! rdr "sym" 2))
-
-            (== code codes/GET_PRIORITY_CACHE)
-            (pcache-get! rdr (read-count! rdr))
-
-            (== code codes/FOOTER)
-            (let [calculated-length (dec (rawIn/bytes-read (.-raw-in rdr)))
-                  magic (+ (* codes/FOOTER 16777216) (read-int24! rdr))]
-              (validateFooter rdr calculated-length magic)
-              (read-object! rdr))
-
-            (== code codes/REGEX) (handle-struct! rdr "regex" 1)
-            (== code codes/URI) (handle-struct! rdr "uri" 1)
-            (== code codes/BIGINT) (handle-struct! rdr "bigint" 1)
-            (== code codes/BIGDEC) (handle-struct! rdr "bigdec" 2)
-            (== code codes/ERROR) (read-object! rdr)
-
-            :else
-            (throw (ex-info (str "unmatched code: " code) {:code code}))))
-        (if (< code 0xF0)
-          ;; 0xD0..0xEF: strings, lists, bytes, structtype
-          (cond
-            (and (>= code codes/STRING_PACKED_LENGTH_START) (< code codes/STRING_PACKED_LENGTH_END))
-            (read-utf8! rdr (- code codes/STRING_PACKED_LENGTH_START))
-
-            (== code codes/STRING)
-            (read-utf8! rdr (read-count! rdr))
-
-            (and (>= code codes/LIST_PACKED_LENGTH_START) (< code codes/LIST_PACKED_LENGTH_END))
-            (internalReadList rdr (- code codes/LIST_PACKED_LENGTH_START))
-
-            (== code codes/LIST)
-            (internalReadList rdr (read-count! rdr))
-
-            (< code codes/BYTES_PACKED_LENGTH_END)
-            (read-fully! rdr (- code codes/BYTES_PACKED_LENGTH_START))
-
-            (== code codes/BYTES)
-            (read-fully! rdr (read-count! rdr))
-
-            (== code codes/STRUCTTYPE)
-            (let [tag (read-object! rdr)
-                  n-fields (read-count! rdr)]
-              (obj-cache-add! (struct-cache! rdr) (StructType. tag n-fields))
-              (handle-struct! rdr tag n-fields))
-
-            (== code codes/BYTES_CHUNK)
-            (internalReadChunkedBytes rdr)
-
-            (== code codes/STRING_CHUNK)
-            (internalReadChunkedString rdr (read-count! rdr))
-
-            (== code codes/BEGIN_CLOSED_LIST)
-            (let [handler (getHandler- rdr "list")]
-              (handler (readClosedList rdr)))
-
-            (== code codes/BEGIN_OPEN_LIST)
-            (let [handler (getHandler- rdr "list")]
-              (handler (readOpenList rdr)))
-
-            :else
-            (throw (ex-info (str "unmatched code: " code) {:code code})))
-          ;; 0xF0..0xFF: primitives, struct, reset
-          (cond
-            (== code codes/DOUBLE) (read-double-raw! rdr)
-            (== code codes/NULL) nil
-            (== code codes/TRUE) true
-            (== code codes/FALSE) false
-            (== code codes/INT) (read-int64! rdr)
-            (== code codes/DOUBLE_0) 0.0
-            (== code codes/DOUBLE_1) 1.0
-            (== code 0xFF) -1
-            (== code codes/FLOAT) (read-float-raw! rdr)
-
-            (== code codes/STRUCT)
-            (let [^StructType st (obj-cache-get! (struct-cache! rdr) (read-count! rdr))]
-              (handle-struct! rdr (.-tag st) (.-fields st)))
-
-            (== code codes/RESET_CACHES)
-            (do (resetCaches rdr) (read-object! rdr))
-
-            :else
-            (throw (ex-info (str "unmatched code: " code) {:code code}))))))))
+  (fastReadCode- rdr code))
 
 (defn- read-set-entries [^FressianReader rdr len]
   (loop [i 0 s (transient #{})]
     (if (< i len)
-      (recur (inc i) (conj! s (read-object! rdr)))
+      (recur (inc i) (conj! s (fastReadObj- rdr)))
       (persistent! s))))
 
 (defn- read-set! [^FressianReader rdr]
-  (let [code (read-byte! rdr)]
+  (let [code (fastReadU8- rdr)]
     (cond
       (and (>= code codes/LIST_PACKED_LENGTH_START)
            (< code codes/LIST_PACKED_LENGTH_END))
@@ -585,63 +1217,34 @@
       (read-set-entries rdr (read-count! rdr))
 
       :else
-      (into #{} (internalRead rdr code)))))
+      (into #{} (fastReadCode- rdr code)))))
 
 (defn readSet [rdr _ _]
   (read-set! rdr))
-
-(def ^:private array-map-cutoff
-  "clojure.data.fressian's map read handler builds a PersistentArrayMap when
-  the flat key/value list is shorter than 16 -- fewer than 8 entries -- and a
-  PersistentHashMap at or above it. Matched exactly so a map read off the wire
-  has the same type, and so the same iteration order, as it does on the JVM."
-  16)
 
 (defn- build-map [kvs]
   (if (< (count kvs) array-map-cutoff)
     (apply array-map kvs)
     (apply hash-map kvs)))
 
-(defn- read-map-entries [^FressianReader rdr len]
-  (let [pairs (quot len 2)]
-    (if (zero? pairs)
-      {}
-      (let [init (if (< len array-map-cutoff)
-                   (transient {})
-                   (transient clojure.lang.PersistentHashMap/EMPTY))]
-        (if-not *keywordize-keys*
-          (loop [i 0 m init]
-            (if (< i pairs)
-              (let [k (read-object! rdr)
-                    v (read-object! rdr)]
-                (recur (inc i) (assoc! m k v)))
-              (persistent! m)))
-          (loop [i 0 m init]
-            (if (< i pairs)
-              (let [k (read-object! rdr)
-                    k (if (string? k) (keyword k) k)
-                    v (read-object! rdr)]
-                (recur (inc i) (assoc! m k v)))
-              (persistent! m))))))))
-
 (defn- read-map! [^FressianReader rdr]
-  (let [code (read-byte! rdr)]
+  (let [code (fastReadU8- rdr)]
     (cond
       (and (>= code codes/LIST_PACKED_LENGTH_START)
            (< code codes/LIST_PACKED_LENGTH_END))
       (let [len (- code codes/LIST_PACKED_LENGTH_START)]
         (if (even? len)
-          (read-map-entries rdr len)
-          (build-map (internalReadList rdr len))))
+          (fastReadMapEntries- rdr len)
+          (build-map (fastReadList- rdr len))))
 
       (== code codes/LIST)
       (let [len (read-count! rdr)]
         (if (even? len)
-          (read-map-entries rdr len)
-          (build-map (internalReadList rdr len))))
+          (fastReadMapEntries- rdr len)
+          (build-map (fastReadList- rdr len))))
 
       :else
-      (let [kvs (internalRead rdr code)]
+      (let [kvs (fastReadCode- rdr code)]
         (build-map
           (if-not *keywordize-keys*
             kvs
@@ -671,33 +1274,31 @@
 (defn readFloatArray [^FressianReader rdr _ _]
   (let [length (read-int! rdr)
         ^floats arr (float-array length)]
-    (if-let [^fress.impl.buffer.BufferReader br (.-fast-br rdr)]
+    (if (or (.-fast-backing rdr) (.-fast-br rdr))
       (loop [i 0]
         (when (< i length)
-          (let [code (buf/fastReadU8 br)
+          (let [code (fastReadU8- rdr)
                 v (if (== code codes/FLOAT)
-                    (Float/intBitsToFloat (unchecked-int (buf/fastReadU32 br)))
-                    (let [o (internalRead rdr code)]
-                      (if (number? o) o (util/expected "float" code (rawIn/bytes-read (.-raw-in rdr)) o))))]
+                    (Float/intBitsToFloat (unchecked-int (fastReadU32- rdr)))
+                    (let [o (fastReadCode- rdr code)]
+                      (if (number? o)
+                        o
+                        (do (fastSyncPos- rdr)
+                            (util/expected "float" code (rawIn/bytes-read (.-raw-in rdr)) o)))))]
             (aset arr i (float v))
             (recur (inc i)))))
       (dotimes [i length] (aset arr i (float (readFloat rdr)))))
     arr))
 
 (defn readDoubleArray [^FressianReader rdr _ _]
-  (let [length (read-int! rdr)]
-    (if-let [^fress.impl.buffer.BufferReader br (.-fast-br rdr)]
-      (buf/fastReadDoubleArray br length (fn [code] (internalReadDouble rdr code)))
-      (let [^doubles arr (double-array length)]
-        (dotimes [i length] (aset arr i (double (internalReadDouble rdr (read-byte! rdr)))))
-        arr))))
+  (fastReadDoubleArr- rdr (read-int! rdr)))
 
 (defn readObjectArray [^FressianReader rdr _ _]
   (let [length (read-int! rdr)
         ^objects arr (object-array length)]
     (loop [i 0]
       (when (< i length)
-        (aset arr i (read-object! rdr))
+        (aset arr i (fastReadObj- rdr))
         (recur (inc i))))
     arr))
 
@@ -706,13 +1307,16 @@
         ^booleans arr (boolean-array length)]
     (loop [i 0]
       (when (< i length)
-        (let [code (read-byte! rdr)
+        (let [code (fastReadU8- rdr)
               v (cond
                   (== code codes/TRUE) true
                   (== code codes/FALSE) false
                   :else
-                  (let [o (internalRead rdr code)]
-                    (if (boolean? o) o (util/expected "boolean" code (rawIn/bytes-read (.-raw-in rdr)) o))))]
+                  (let [o (fastReadCode- rdr code)]
+                    (if (boolean? o)
+                      o
+                      (do (fastSyncPos- rdr)
+                          (util/expected "boolean" code (rawIn/bytes-read (.-raw-in rdr)) o)))))]
           (aset arr i v)
           (recur (inc i)))))
     arr))
@@ -730,43 +1334,14 @@
               (bit-and (aget bs (+ off 7)) 0xFF))]
     (+ (* hi 4294967296) lo)))
 
-(defn- read-uuid! [^FressianReader rdr]
-  (if-let [^fress.impl.buffer.BufferReader br (.-fast-br rdr)]
-    (or (buf/fastReadUuid br)
-        (let [code (buf/fastReadU8 br)]
-          (if (== code codes/BYTES)
-            (let [len-code (buf/fastReadU8 br)
-                  len (if (<= len-code 0x3F) len-code (internalReadInt rdr len-code))]
-              (if (== len 16)
-                (let [msb (buf/fastReadI64 br)
-                      lsb (buf/fastReadI64 br)]
-                  (java.util.UUID. msb lsb))
-                (throw (ex-info (str "invalid UUID buffer size:" len) {}))))
-            (let [^bytes bytes (internalRead rdr code)]
-              (when-not (== (alength bytes) 16)
-                (throw (ex-info (str "invalid UUID buffer size:" (alength bytes)) {})))
-              (java.util.UUID. (bytes->long bytes 0) (bytes->long bytes 8))))))
-    (let [code (read-byte! rdr)]
-      (if (== code codes/BYTES)
-        (let [len (read-count! rdr)]
-          (if (== len 16)
-            (let [msb (read-int64! rdr)
-                  lsb (read-int64! rdr)]
-              (java.util.UUID. msb lsb))
-            (throw (ex-info (str "invalid UUID buffer size:" len) {}))))
-        (let [^bytes bytes (internalRead rdr code)]
-          (when-not (== (alength bytes) 16)
-            (throw (ex-info (str "invalid UUID buffer size:" (alength bytes)) {})))
-          (java.util.UUID. (bytes->long bytes 0) (bytes->long bytes 8)))))))
-
 (defn readUUID [rdr _ _]
-  (read-uuid! rdr))
+  (fastReadUuid- rdr))
 
 (defn readRegex [rdr _ _]
-  (re-pattern (read-object! rdr)))
+  (re-pattern (fastReadObj- rdr)))
 
 (defn readUri [rdr _ _]
-  (java.net.URI. (read-object! rdr)))
+  (java.net.URI. (fastReadObj- rdr)))
 
 (defn- read-inst! [^FressianReader rdr]
   (java.util.Date. (long (read-int! rdr))))
@@ -774,114 +1349,40 @@
 (defn readInst [rdr _ _]
   (read-inst! rdr))
 
-(defn- ensure-kw-cache! ^KwCache [^FressianReader rdr]
-  (or (.-kwCache rdr)
-      (let [^ints ns-idx (int-array 32)]
-        (dotimes [i 32] (aset ns-idx i -2))
-        (let [kc (KwCache. ns-idx (object-array 32))]
-          (set! (.-kwCache rdr) kc)
-          kc))))
-
-(defn- read-keyword! [^FressianReader rdr]
-  (let [c1 (read-byte! rdr)]
-    (cond
-      (== c1 codes/NULL)
-      (let [c2 (read-byte! rdr)]
-        (cond
-          (== c2 codes/PUT_PRIORITY_CACHE)
-          (keyword nil (read-and-cache-priority! rdr))
-
-          (and (>= c2 codes/PRIORITY_CACHE_PACKED_START)
-               (< c2 codes/PRIORITY_CACHE_PACKED_END))
-          (let [name-slot (- c2 codes/PRIORITY_CACHE_PACKED_START)
-                kc (ensure-kw-cache! rdr)
-                ^ints ns-idx (.-ns-idx kc)
-                ^objects kw-arr (.-kws kc)]
-            (if (== (aget ns-idx name-slot) -1)
-              (aget kw-arr name-slot)
-              (let [name-str (pcache-get! rdr name-slot)
-                    kw (keyword nil name-str)]
-                (when (string? name-str)
-                  (aset ns-idx name-slot -1)
-                  (aset kw-arr name-slot kw))
-                kw)))
-
-          :else
-          (keyword nil (internalRead rdr c2))))
-
-      (and (>= c1 codes/PRIORITY_CACHE_PACKED_START)
-           (< c1 codes/PRIORITY_CACHE_PACKED_END))
-      (let [ns-slot (- c1 codes/PRIORITY_CACHE_PACKED_START)
-            c2 (read-byte! rdr)]
-        (cond
-          (and (>= c2 codes/PRIORITY_CACHE_PACKED_START)
-               (< c2 codes/PRIORITY_CACHE_PACKED_END))
-          (let [name-slot (- c2 codes/PRIORITY_CACHE_PACKED_START)
-                kc (ensure-kw-cache! rdr)
-                ^ints ns-idx (.-ns-idx kc)
-                ^objects kw-arr (.-kws kc)]
-            (if (== (aget ns-idx name-slot) ns-slot)
-              (aget kw-arr name-slot)
-              (let [ns-str (pcache-get! rdr ns-slot)
-                    name-str (pcache-get! rdr name-slot)
-                    kw (keyword ns-str name-str)]
-                (when (and (or (nil? ns-str) (string? ns-str)) (string? name-str))
-                  (aset ns-idx name-slot ns-slot)
-                  (aset kw-arr name-slot kw))
-                kw)))
-
-          (== c2 codes/PUT_PRIORITY_CACHE)
-          (let [ns-str (pcache-get! rdr ns-slot)]
-            (keyword ns-str (read-and-cache-priority! rdr)))
-
-          :else
-          (keyword (pcache-get! rdr ns-slot) (internalRead rdr c2))))
-
-      (== c1 codes/PUT_PRIORITY_CACHE)
-      (let [ns-str (read-and-cache-priority! rdr)
-            c2 (read-byte! rdr)
-            name-str (if (== c2 codes/PUT_PRIORITY_CACHE)
-                       (read-and-cache-priority! rdr)
-                       (internalRead rdr c2))]
-        (keyword ns-str name-str))
-
-      :else
-      (let [ns-str (internalRead rdr c1)
-            name-str (read-object! rdr)]
-        (keyword ns-str name-str)))))
-
 (defn readKeyword [rdr _ _]
-  (read-keyword! rdr))
+  (fastReadKeyword- rdr))
 
 (defn- read-symbol! [^FressianReader rdr]
-  (symbol (read-object! rdr) (read-object! rdr)))
+  (let [ns-s (fastReadObj- rdr)
+        nm-s (fastReadObj- rdr)]
+    (symbol ns-s nm-s)))
 
 (defn readSymbol [rdr _ _]
   (read-symbol! rdr))
 
-(defn readRecord [rdr tag component-count name->map-ctor]
-  (let [rname (read-object! rdr)
-        rmap (read-object! rdr)]
+(defn readRecord [rdr _tag _component-count name->map-ctor]
+  (let [rname (fastReadObj- rdr)
+        rmap (fastReadObj- rdr)]
     (if-let [rcons (get name->map-ctor (name rname))]
       (rcons rmap)
       (TaggedObject. "record" [rname rmap]))))
 
 (defn readBigInt
   [rdr _ _]
-  (bn/bytes->bigint (read-object! rdr)))
+  (bn/bytes->bigint (fastReadObj- rdr)))
 
 (defn readBigDecimal
   "BIGDEC (0xC7) carries two fields: the unscaled value as bytes (a bigint) and
    an integer scale. Value = unscaled x 10^-scale. Mirrors JVM Fressian's default
    BigDecimal read; returns a fress.impl.bigdec/Bigdec."
   [rdr _ _]
-  (let [unscaled (bn/bytes->bigint (read-object! rdr))
-        scale (read-object! rdr)]
+  (let [unscaled (bn/bytes->bigint (fastReadObj- rdr))
+        scale (fastReadObj- rdr)]
     (bd/->Bigdec unscaled scale)))
 
 (defn readChar
   [rdr _ _]
-  (char (read-object! rdr)))
+  (char (fastReadObj- rdr)))
 
 (def default-read-handlers
   (table/from-array
@@ -1020,15 +1521,17 @@
                   (effective-read-map (:handlers-map bundle) name->map-ctor))
         default-core? (boolean (:default-core? bundle))]
     (if (and (not checksum?) (bytes? in))
-      (let [br (buf/make-buffer-reader in off)
+      (let [^bytes bs in
+            end (alength bs)
+            br (buf/->BufferReader bs off end off nil)
             raw-in (rawIn/->RawInput br nil true)]
-        (FressianReader. raw-in br eff-map default-core? nil 0 nil nil))
+        (FressianReader. raw-in br bs end eff-map default-core? off nil nil 0 nil nil nil))
       (let [raw-in (rawIn/raw-input in off checksum?)
             fast-br (when (and (not checksum?)
                                (instance? fress.impl.raw_input.RawInput raw-in)
                                (.-br? ^fress.impl.raw_input.RawInput raw-in))
                       (.-in ^fress.impl.raw_input.RawInput raw-in))]
-        (FressianReader. raw-in fast-br eff-map default-core? nil 0 nil nil)))))
+        (FressianReader. raw-in fast-br nil 0 eff-map default-core? 0 nil nil 0 nil nil nil)))))
 
 (defn reader
   [in & {:keys [handlers checksum? offset name->map-ctor]

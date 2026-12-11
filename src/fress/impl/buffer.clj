@@ -80,7 +80,7 @@
   (fastWriteUuid [this msb lsb])
   (fastWriteString [this s]))
 
-(defn- ascii-slice?
+(defn ascii-slice?
   [^bytes backing p len]
   (cond
     (== len 1) (>= (aget backing p) 0)
