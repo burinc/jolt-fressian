@@ -206,31 +206,31 @@
 
 (defn- write-byte! [^FressianWriter wtr b]
   (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-byte! bos b)
+    (buf/fastWriteByte bos b)
     (rawOut/write-byte! (.-raw-out wtr) b)))
 
 (defn- write-bytes! [^FressianWriter wtr ^bytes bs off len]
   (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-bytes! bos bs off len)
+    (buf/fastWriteBytes bos bs off len)
     (rawOut/write-bytes! (.-raw-out wtr) bs off len)))
 
 (defn- write-int48! [^FressianWriter wtr i]
   (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-i48! bos i)
+    (buf/fastWriteI48 bos i)
     (rawOut/write-int48! (.-raw-out wtr) i)))
 
 (defn- write-int64! [^FressianWriter wtr i]
   (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-i64! bos i)
+    (buf/fastWriteI64 bos i)
     (rawOut/write-int64! (.-raw-out wtr) i)))
 
 (defn- write-double! [^FressianWriter wtr d]
-  (cond
-    (== d 0.0) (write-byte! wtr codes/DOUBLE_0)
-    (== d 1.0) (write-byte! wtr codes/DOUBLE_1)
-    :else (if-let [bos (.-fast-bos wtr)]
-            (buf/bos-write-tag-i64! bos codes/DOUBLE (Double/doubleToRawLongBits (double d)))
-            (let [raw (.-raw-out wtr)]
+  (if-let [bos (.-fast-bos wtr)]
+    (buf/fastWriteDouble bos d)
+    (cond
+      (== d 0.0) (rawOut/write-byte! (.-raw-out wtr) codes/DOUBLE_0)
+      (== d 1.0) (rawOut/write-byte! (.-raw-out wtr) codes/DOUBLE_1)
+      :else (let [raw (.-raw-out wtr)]
               (rawOut/write-byte! raw codes/DOUBLE)
               (rawOut/write-int64! raw (Double/doubleToRawLongBits (double d)))))))
 
@@ -278,7 +278,7 @@
     (let [lo (bit-and n 0xFF)
           tag (+ codes/INT_PACKED_2_ZERO (quot (- n lo) 256))]
       (if-let [bos (.-fast-bos wtr)]
-        (buf/bos-write-2! bos tag lo)
+        (buf/fastWrite2 bos tag lo)
         (let [raw (.-raw-out wtr)]
           (rawOut/write-byte! raw tag)
           (rawOut/write-byte! raw lo))))
@@ -287,7 +287,7 @@
     (let [lo (bit-and n 0xFFFF)
           tag (+ codes/INT_PACKED_3_ZERO (quot (- n lo) 65536))]
       (if-let [bos (.-fast-bos wtr)]
-        (buf/bos-write-tag-i16! bos tag lo)
+        (buf/fastWriteTagI16 bos tag lo)
         (let [raw (.-raw-out wtr)]
           (rawOut/write-byte! raw tag)
           (rawOut/write-int16! raw lo))))
@@ -296,7 +296,7 @@
     (let [lo (bit-and n 0xFFFFFF)
           tag (+ codes/INT_PACKED_4_ZERO (quot (- n lo) 16777216))]
       (if-let [bos (.-fast-bos wtr)]
-        (buf/bos-write-tag-i24! bos tag lo)
+        (buf/fastWriteTagI24 bos tag lo)
         (let [raw (.-raw-out wtr)]
           (rawOut/write-byte! raw tag)
           (rawOut/write-int24! raw lo))))
@@ -305,7 +305,7 @@
     (let [lo (bit-and n 0xFFFFFFFF)
           tag (+ codes/INT_PACKED_5_ZERO (quot (- n lo) 4294967296))]
       (if-let [bos (.-fast-bos wtr)]
-        (buf/bos-write-tag-i32! bos tag lo)
+        (buf/fastWriteTagI32 bos tag lo)
         (let [raw (.-raw-out wtr)]
           (rawOut/write-byte! raw tag)
           (rawOut/write-int32! raw lo))))
@@ -314,7 +314,7 @@
     (let [lo (bit-and n 0xFFFFFFFFFF)
           tag (+ codes/INT_PACKED_6_ZERO (quot (- n lo) 1099511627776))]
       (if-let [bos (.-fast-bos wtr)]
-        (buf/bos-write-tag-i40! bos tag lo)
+        (buf/fastWriteTagI40 bos tag lo)
         (let [raw (.-raw-out wtr)]
           (rawOut/write-byte! raw tag)
           (rawOut/write-int40! raw lo))))
@@ -323,14 +323,14 @@
     (let [lo (bit-and n 0xFFFFFFFFFFFF)
           tag (+ codes/INT_PACKED_7_ZERO (quot (- n lo) 281474976710656))]
       (if-let [bos (.-fast-bos wtr)]
-        (buf/bos-write-tag-i48! bos tag lo)
+        (buf/fastWriteTagI48 bos tag lo)
         (do
           (write-byte! wtr tag)
           (write-int48! wtr lo))))
 
     :else
     (if-let [bos (.-fast-bos wtr)]
-      (buf/bos-write-tag-i64! bos codes/INT n)
+      (buf/fastWriteTagI64 bos codes/INT n)
       (do
         (write-byte! wtr codes/INT)
         (write-int64! wtr n)))))
@@ -351,7 +351,7 @@
   [this s]
   (let [st (if (string? s) s (str s))
         bos (.-fast-bos this)]
-    (when-not (and bos (buf/bos-write-short-ascii! bos st))
+    (when-not (and bos (buf/fastWriteString bos st))
       (let [bytes (byte-array st)
             total (alength bytes)]
         (if (<= total ranges/BYTE_CHUNK_SIZE)
@@ -573,7 +573,7 @@
 
 (defn writeUUID [wtr ^java.util.UUID u]
   (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-uuid! bos (.getMostSignificantBits u) (.getLeastSignificantBits u))
+    (buf/fastWriteUuid bos (.getMostSignificantBits u) (.getLeastSignificantBits u))
     (let [raw (.-raw-out wtr)]
       (rawOut/write-byte! raw codes/_UUID)
       (rawOut/write-byte! raw codes/BYTES)
@@ -608,15 +608,8 @@
   (write-byte! wtr codes/DOUBLE_ARRAY)
   (let [length (alength a)]
     (internalWriteInt wtr length)
-    (if-let [^fress.impl.buffer.BytesOutputStream bos (.-fast-bos wtr)]
-      (loop [i 0]
-        (when (< i length)
-          (let [d (aget a i)]
-            (cond
-              (== d 0.0) (buf/bos-write-byte! bos codes/DOUBLE_0)
-              (== d 1.0) (buf/bos-write-byte! bos codes/DOUBLE_1)
-              :else (buf/bos-write-tag-i64! bos codes/DOUBLE (Double/doubleToRawLongBits d))))
-          (recur (inc i))))
+    (if-let [bos (.-fast-bos wtr)]
+      (buf/fastWriteDoubleArray bos a)
       (loop [i 0]
         (when (< i length)
           (write-double! wtr (aget a i))

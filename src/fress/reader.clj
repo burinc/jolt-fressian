@@ -167,57 +167,57 @@
 
 (defn- read-byte! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
-    (buf/br-read-u8! br)
+    (buf/fastReadU8 br)
     (rawIn/read-byte! (.-raw-in rdr))))
 
 (defn- read-int16! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
-    (buf/br-read-u16! br)
+    (buf/fastReadU16 br)
     (rawIn/read-int16! (.-raw-in rdr))))
 
 (defn- read-int24! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
-    (buf/br-read-u24! br)
+    (buf/fastReadU24 br)
     (rawIn/read-int24! (.-raw-in rdr))))
 
 (defn- read-int32! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
-    (buf/br-read-u32! br)
+    (buf/fastReadU32 br)
     (rawIn/read-int32! (.-raw-in rdr))))
 
 (defn- read-int40! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
-    (buf/br-read-u40! br)
+    (buf/fastReadU40 br)
     (rawIn/read-int40! (.-raw-in rdr))))
 
 (defn- read-int48! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
-    (buf/br-read-u48! br)
+    (buf/fastReadU48 br)
     (rawIn/read-int48! (.-raw-in rdr))))
 
 (defn- read-int64! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
-    (buf/br-read-i64! br)
+    (buf/fastReadI64 br)
     (rawIn/read-int64! (.-raw-in rdr))))
 
 (defn- read-double-raw! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
-    (Double/longBitsToDouble (buf/br-read-i64! br))
+    (buf/fastReadDouble br)
     (rawIn/read-double! (.-raw-in rdr))))
 
 (defn- read-float-raw! [^FressianReader rdr]
   (if-let [br (.-fast-br rdr)]
-    (Float/intBitsToFloat (unchecked-int (buf/br-read-u32! br)))
+    (Float/intBitsToFloat (unchecked-int (buf/fastReadU32 br)))
     (rawIn/read-float! (.-raw-in rdr))))
 
 (defn- read-fully! [^FressianReader rdr length]
   (if-let [br (.-fast-br rdr)]
-    (buf/br-read-bytes! br length)
+    (buf/fastReadBytes br length)
     (rawIn/read-fully! (.-raw-in rdr) length)))
 
 (defn- read-utf8! [^FressianReader rdr length]
   (if-let [br (.-fast-br rdr)]
-    (buf/br-read-utf8! br length)
+    (buf/fastReadUtf8 br length)
     (rawIn/read-utf8! (.-raw-in rdr) length)))
 
 (defn read-object!
@@ -674,9 +674,9 @@
     (if-let [^fress.impl.buffer.BufferReader br (.-fast-br rdr)]
       (loop [i 0]
         (when (< i length)
-          (let [code (buf/br-read-u8! br)
+          (let [code (buf/fastReadU8 br)
                 v (if (== code codes/FLOAT)
-                    (Float/intBitsToFloat (unchecked-int (buf/br-read-u32! br)))
+                    (Float/intBitsToFloat (unchecked-int (buf/fastReadU32 br)))
                     (let [o (internalRead rdr code)]
                       (if (number? o) o (util/expected "float" code (rawIn/bytes-read (.-raw-in rdr)) o))))]
             (aset arr i (float v))
@@ -685,21 +685,12 @@
     arr))
 
 (defn readDoubleArray [^FressianReader rdr _ _]
-  (let [length (read-int! rdr)
-        ^doubles arr (double-array length)]
+  (let [length (read-int! rdr)]
     (if-let [^fress.impl.buffer.BufferReader br (.-fast-br rdr)]
-      (loop [i 0]
-        (when (< i length)
-          (let [code (buf/br-read-u8! br)
-                v (cond
-                    (== code codes/DOUBLE) (Double/longBitsToDouble (buf/br-read-i64! br))
-                    (== code codes/DOUBLE_0) 0.0
-                    (== code codes/DOUBLE_1) 1.0
-                    :else (double (internalReadDouble rdr code)))]
-            (aset arr i v)
-            (recur (inc i)))))
-      (dotimes [i length] (aset arr i (double (internalReadDouble rdr (read-byte! rdr))))))
-    arr))
+      (buf/fastReadDoubleArray br length (fn [code] (internalReadDouble rdr code)))
+      (let [^doubles arr (double-array length)]
+        (dotimes [i length] (aset arr i (double (internalReadDouble rdr (read-byte! rdr)))))
+        arr))))
 
 (defn readObjectArray [^FressianReader rdr _ _]
   (let [length (read-int! rdr)
@@ -741,19 +732,20 @@
 
 (defn- read-uuid! [^FressianReader rdr]
   (if-let [^fress.impl.buffer.BufferReader br (.-fast-br rdr)]
-    (let [code (buf/br-read-u8! br)]
-      (if (== code codes/BYTES)
-        (let [len-code (buf/br-read-u8! br)
-              len (if (<= len-code 0x3F) len-code (internalReadInt rdr len-code))]
-          (if (== len 16)
-            (let [msb (buf/br-read-i64! br)
-                  lsb (buf/br-read-i64! br)]
-              (java.util.UUID. msb lsb))
-            (throw (ex-info (str "invalid UUID buffer size:" len) {}))))
-        (let [^bytes bytes (internalRead rdr code)]
-          (when-not (== (alength bytes) 16)
-            (throw (ex-info (str "invalid UUID buffer size:" (alength bytes)) {})))
-          (java.util.UUID. (bytes->long bytes 0) (bytes->long bytes 8)))))
+    (or (buf/fastReadUuid br)
+        (let [code (buf/fastReadU8 br)]
+          (if (== code codes/BYTES)
+            (let [len-code (buf/fastReadU8 br)
+                  len (if (<= len-code 0x3F) len-code (internalReadInt rdr len-code))]
+              (if (== len 16)
+                (let [msb (buf/fastReadI64 br)
+                      lsb (buf/fastReadI64 br)]
+                  (java.util.UUID. msb lsb))
+                (throw (ex-info (str "invalid UUID buffer size:" len) {}))))
+            (let [^bytes bytes (internalRead rdr code)]
+              (when-not (== (alength bytes) 16)
+                (throw (ex-info (str "invalid UUID buffer size:" (alength bytes)) {})))
+              (java.util.UUID. (bytes->long bytes 0) (bytes->long bytes 8))))))
     (let [code (read-byte! rdr)]
       (if (== code codes/BYTES)
         (let [len (read-count! rdr)]
@@ -1028,7 +1020,7 @@
                   (effective-read-map (:handlers-map bundle) name->map-ctor))
         default-core? (boolean (:default-core? bundle))]
     (if (and (not checksum?) (bytes? in))
-      (let [br (buf/->BufferReader in off (alength ^bytes in) off)
+      (let [br (buf/make-buffer-reader in off)
             raw-in (rawIn/->RawInput br nil true)]
         (FressianReader. raw-in br eff-map default-core? nil 0 nil nil))
       (let [raw-in (rawIn/raw-input in off checksum?)

@@ -292,6 +292,6 @@
        (buf/bos-to-byte-array bos))
 
      :else
-     (write-with-opts obj {k1 v1 k2 v2})))
+     (write-with-opts obj (hash-map k1 v1 k2 v2))))
   ([obj k1 v1 k2 v2 & more]
    (write-with-opts obj (apply hash-map k1 v1 k2 v2 more))))
